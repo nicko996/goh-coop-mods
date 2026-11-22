@@ -1705,7 +1705,8 @@ static void auto_step(HWND hwnd)
   ULONGLONG now = GetTickCount64();
   LONG st = g_auto_state;
   if (st == 1) {
-    if (now - g_auto_t0 < 2000) return;              /* let every peer execute the reload command */
+    /* the server sends cs:L to every client together: the host has it, the others get it within network latency */
+    if (now - g_auto_t0 < (g_auto_plain ? 0ULL : 500ULL)) return;
     void *gc = g_game_client();
     int host = vcall_bool(gc, 0xb8);
     int srv = g_auto_plain || server_marker_present();
@@ -1731,7 +1732,7 @@ static void auto_step(HWND hwnd)
       logf_("auto restart: reload no longer armed: done");
       g_auto_state = 0; KillTimer(hwnd, AUTO_TIMER); return;
     }
-    if (now - g_auto_t0 < 3000) return;
+    if (now - g_auto_t0 < 500) return;
     void *svc = g_session_service();
     if (svc == NULL || !vcall_bool(svc, 0xb8)) return;
     void *session = g_session_of(svc);
