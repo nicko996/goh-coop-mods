@@ -22,7 +22,7 @@
  * Log: %TEMP%\goh_coop_checkpoint_<exe name>.log
  */
 #define GOH_MOD_NAME "coop_checkpoint"
-#define GOH_MOD_VERSION "1.0.4"   /* this mod's own version (release tag <mod-id>-v<version>) */
+#define GOH_MOD_VERSION "1.0.5"   /* this mod's own version (release tag <mod-id>-v<version>) */
 #include "../../common/goh_common.h"
 
 /* ------------------------------------------------------------------ coop checkpoint: save */
@@ -139,6 +139,213 @@ static void checkpoint_save(void)
   if (p->size > 0 && p->size < 400) remember_checkpoint_path(s, p->size);
 }
 
+/* ---- script threads in checkpoints (dedicated server) ----
+ * A trigger's actions run as a script thread (Helper::Thread::eExecuter, kept in the eManager vector).  The save
+ * writes every thread with a current statement (+0x28 != 0) in game.scn {Threads} (position, delays, loop
+ * counters), and a reloaded checkpoint resumes them.  Two cases were lost:
+ *  - the thread that runs {"autosave"} itself: the step function (1.067 0x818b30) clears +0x28 while a statement
+ *    executes, and a trigger whose first actions run at once is not even in the vector yet (it is added after
+ *    its first step).  So everything after an autosave in a mission trigger was dropped by a reload (music,
+ *    waypoints, the next waves...).  During our save the thread gets its autosave statement back (recorded by a
+ *    redirect of the step's execute call) and, if needed, a temporary place at the end of the vector.  After a
+ *    reload it resumes at that statement: the DLL recognises the repeated autosave (same restored thread, same
+ *    statement), does not save again, and runs [coop_ckpt]/after_reload at once (the resumed thread then clears
+ *    the "restored" marks, which that trigger waits for).
+ *  - nothing else: delays and loops of the other threads were already in the server's checkpoints (since the
+ *    script-thread global is cleared during the save). */
+typedef char (*StmtExecFn)(void *stmt);
+static StmtExecFn g_stmt_exec_orig;
+static void *volatile g_cur_thread, *volatile g_cur_stmt;   /* statement being executed and its thread */
+static BYTE *volatile *g_thread_vec;   /* eManager vector: [0] begin, [1] end, [2] capacity (void * items) */
+static BYTE *g_triggers;               /* trigger container: Helper::eTrigger * vector at +0x20 / +0x28 */
+typedef void (*FireFn)(void *trigger, char on);
+static FireFn g_fire_orig;
+static volatile LONG *g_game_progress; /* "GameProgress": 0 running, 1 won, 2 lost (no trigger fires) */
+static void **g_resume;                /* after a reload: (thread, current statement) pairs of the restored threads */
+static int g_resume_n;
+
+static char on_stmt_exec(void *stmt)
+{
+  void *pt = g_cur_thread, *ps = g_cur_stmt;
+  g_cur_thread = g_exec_thread ? *g_exec_thread : NULL;
+  g_cur_stmt = stmt;
+  char r = g_stmt_exec_orig(stmt);
+  g_cur_thread = pt;
+  g_cur_stmt = ps;
+  return r;
+}
+
+/* name of a thread's trigger (std::string at trigger+0x100), or "waypoint" */
+static const char *thread_name(BYTE *thread, char *buf, size_t cap)
+{
+  BYTE *trigger = NULL;
+  snprintf(buf, cap, "?");
+  if (!safe_read(thread + 0x18, &trigger, sizeof trigger)) return buf;
+  if (trigger == NULL) { snprintf(buf, cap, "(waypoint)"); return buf; }
+  return msvc_cstr((const MsvcString *) (trigger + 0x100), buf, cap);
+}
+
+static BYTE *find_trigger(const char *name)
+{
+  if (g_triggers == NULL) return NULL;
+  BYTE **it = *(BYTE ***) (g_triggers + 0x20), **end = *(BYTE ***) (g_triggers + 0x28);
+  char buf[128];
+  for (; it != NULL && it < end; it++)
+    if (strcmp(msvc_cstr((const MsvcString *) (*it + 0x100), buf, sizeof buf), name) == 0) return *it;
+  return NULL;
+}
+
+/* before the server's checkpoint: give the running thread its autosave statement back.  Returns flags for
+ * thread_after_save: 1 = statement set, 2 = added to the vector */
+static int thread_before_save(void)
+{
+  BYTE *thr = g_exec_thread ? (BYTE *) *g_exec_thread : NULL;
+  if (g_thread_vec == NULL || thr == NULL) return 0;
+  char name[128];
+  thread_name(thr, name, sizeof name);
+  if (g_cur_thread != thr || g_cur_stmt == NULL || *(void *volatile *) (thr + 0x28) != NULL) {
+    logf_("checkpoint: running script thread of '%s' not recognised: its actions after the autosave are not saved", name);
+    return 0;
+  }
+  *(void *volatile *) (thr + 0x28) = g_cur_stmt;
+  int r = 1;
+  BYTE **it = (BYTE **) g_thread_vec[0], **end = (BYTE **) g_thread_vec[1];
+  int listed = 0;
+  for (; it < end; it++) if (*it == thr) { listed = 1; break; }
+  if (!listed) {
+    if (g_thread_vec[1] < g_thread_vec[2]) {
+      *(BYTE **) g_thread_vec[1] = thr;
+      g_thread_vec[1] += sizeof(void *);
+      r |= 2;
+    } else {
+      logf_("checkpoint: thread list of '%s' full: its actions after the autosave are not saved", name);
+    }
+  }
+  logf_("checkpoint: script thread of '%s' saved at its autosave%s", name, (r & 2) ? " (added to the thread list for the save)" : "");
+  return r;
+}
+
+static void thread_after_save(int flags)
+{
+  BYTE *thr = g_exec_thread ? (BYTE *) *g_exec_thread : NULL;
+  if (flags == 0 || thr == NULL) return;
+  if ((flags & 2) && g_thread_vec[1] > g_thread_vec[0] && *(BYTE **) (g_thread_vec[1] - sizeof(void *)) == thr)
+    g_thread_vec[1] -= sizeof(void *);
+  *(void *volatile *) (thr + 0x28) = NULL;
+}
+
+/* after a reload: remember where every restored thread stands */
+static void threads_after_load(void)
+{
+  free(g_resume);
+  g_resume = NULL;
+  g_resume_n = 0;
+  if (g_thread_vec == NULL) return;
+  BYTE **it = (BYTE **) g_thread_vec[0], **end = (BYTE **) g_thread_vec[1];
+  int n = (int) (end - it);
+  logf_("RELOAD: %d script threads restored", n);
+  if (n <= 0) return;
+  g_resume = (void **) calloc((size_t) n * 2, sizeof(void *));
+  if (g_resume == NULL) return;
+  char name[128];
+  for (int i = 0; i < n; i++) {
+    g_resume[2 * i] = it[i];
+    g_resume[2 * i + 1] = *(void **) (it[i] + 0x28);
+    if (i < 16) logf_("   thread %d: %s", i, thread_name(it[i], name, sizeof name));
+  }
+  g_resume_n = n;
+}
+
+/* a restored thread repeating the autosave it was saved at: returns 1 (the command must do nothing) */
+static int resumed_autosave(void)
+{
+  BYTE *thr = g_exec_thread ? (BYTE *) *g_exec_thread : NULL;
+  if (g_resume_n == 0 || thr == NULL || g_cur_thread != thr) return 0;
+  for (int i = 0; i < g_resume_n; i++) {
+    if (g_resume[2 * i] != thr || g_resume[2 * i + 1] != g_cur_stmt) continue;
+    g_resume[2 * i] = NULL;
+    char name[128];
+    logf_("RELOAD: thread of '%s' resumed at its autosave: not saved again, the rest of its actions follows",
+          thread_name(thr, name, sizeof name));
+    BYTE *t = find_trigger("[coop_ckpt]/after_reload");
+    if (t != NULL && g_fire_orig != NULL) {
+      g_fire_orig(t, 1);
+      logf_("RELOAD: [coop_ckpt]/after_reload started (on %d)", (int) t[0x130]);
+    } else
+      logf_("RELOAD: [coop_ckpt]/after_reload not found: left to its own condition");
+    return 1;
+  }
+  return 0;
+}
+
+/* Helper::eTrigger fire (1.067 0x7aa440, 1.069 0x7c5c30): does nothing once GameProgress is 2 (mission
+ * failed), so after a defeat the Reload button was dead.  Our reload trigger is fired anyway: its first
+ * action (the reload request) runs at once, inside the fire. */
+static int on_trigger_fire(void *trigger, void *on)
+{
+  if ((BYTE) (ULONG_PTR) on == 0 || g_game_progress == NULL || *g_game_progress != 2) return 0;
+  char name[128];
+  msvc_cstr((const MsvcString *) ((BYTE *) trigger + 0x100), name, sizeof name);
+  if (strcmp(name, "[coop_ckpt]/click_reload") != 0) return 0;
+  logf_("reload requested after the mission was lost: reload trigger run anyway");
+  LONG progress = *g_game_progress;
+  *g_game_progress = 0;
+  g_fire_orig(trigger, 1);
+  *g_game_progress = progress;
+  return 1;
+}
+
+/* step: mov [rsi+28h],rbp; mov rcx,rbx; mov rdi,[rip+current]; mov [rip+current],rsi; call <execute>;
+ *       mov [rip+current],rdi; test al,al */
+static const int SIG_THREAD_STEP_EXEC[] = {
+  0x48,0x89,0x6E,0x28,0x48,0x8B,0xCB,0x48,0x8B,0x3D,W,W,W,W,0x48,0x89,0x35,W,W,W,W,0xE8,W,W,W,W,
+  0x48,0x89,0x3D,W,W,W,W,0x84,0xC0 };
+/* eManager: write every thread: mov rbx,[rip+begin]; mov rsi,rcx; mov rdi,[rip+end]; ...; cmp qword [rcx+28h],0 */
+static const int SIG_THREADS_SAVE[] = {
+  0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x1D,W,W,W,W,0x48,0x8B,
+  0xF1,0x48,0x8B,0x3D,W,W,W,W,0x48,0x3B,0xDF,0x74,W,0x48,0x8B,0x0B,0x48,0x83,0x79,0x28,0x00,0x74,W,0x48,0x8B,0xD6,0xE8 };
+/* thread loader: lea rdx,[rbp-80h]; lea rcx,[rip+triggers]; call <find by name>; mov [r13+18h],rax;
+ * mov rcx,[rax+0B8h] */
+static const int SIG_TRIGGER_LOOKUP[] = {
+  0x48,0x8D,0x55,0x80,0x48,0x8D,0x0D,W,W,W,W,0xE8,W,W,W,W,0x49,0x89,0x45,0x18,0x48,0x8B,0x88,0xB8,0x00,0x00,0x00 };
+/* fire: push rbx; sub rsp,60h; cmp byte [rcx+131h],0; mov rbx,rcx; jne; cmp dword [rip+GameProgress],2; je;
+ *       cmp [rcx+130h],dl */
+static const int SIG_TRIGGER_FIRE[] = {
+  0x40,0x53,0x48,0x83,0xEC,0x60,0x80,0xB9,0x31,0x01,0x00,0x00,0x00,0x48,0x8B,0xD9,0x0F,0x85,W,W,W,W,
+  0x83,0x3D,W,W,W,W,0x02,0x0F,0x84,W,W,W,W,0x38,0x91,0x30,0x01,0x00,0x00 };
+
+static void install_script_threads(void)
+{
+  BYTE *st = NULL, *sv = NULL, *lk = NULL, *fi = NULL;
+  int n1 = scan(SIG_THREAD_STEP_EXEC, COUNT(SIG_THREAD_STEP_EXEC), &st);
+  int n2 = scan(SIG_THREADS_SAVE, COUNT(SIG_THREADS_SAVE), &sv);
+  int n3 = scan(SIG_TRIGGER_LOOKUP, COUNT(SIG_TRIGGER_LOOKUP), &lk);
+  int n4 = scan(SIG_TRIGGER_FIRE, COUNT(SIG_TRIGGER_FIRE), &fi);
+  if (n4 == 1) {
+    g_game_progress = (volatile LONG *) (fi + 29 + *(INT32 *) (fi + 24));
+    if (install_entry_hook(fi, 6, on_trigger_fire, (void **) &g_fire_orig, "reload: trigger fire (Reload after a defeat)"))
+      logf_("reload: game progress at +0x%llx", (unsigned long long) ((BYTE *) g_game_progress - g_base));
+  } else
+    logf_("ERROR: reload: trigger fire signature matches %d: no Reload after a defeat", n4);
+  if (n1 != 1 || n2 != 1 || n3 != 1 || g_exec_thread == NULL) {
+    logf_("ERROR: script threads: step %d, save %d, trigger lookup %d matches, thread global %s: "
+          "actions after an autosave are not kept", n1, n2, n3, g_exec_thread ? "ok" : "missing");
+    return;
+  }
+  BYTE *cur = st + 14 + *(INT32 *) (st + 10);
+  if (cur != (BYTE *) g_exec_thread) { logf_("ERROR: script threads: unexpected current-thread global"); return; }
+  g_thread_vec = (BYTE *volatile *) (sv + 22 + *(INT32 *) (sv + 18));
+  g_triggers = lk + 11 + *(INT32 *) (lk + 7);
+  if (!redirect_call(st + 21, (void *) on_stmt_exec, (void **) &g_stmt_exec_orig)) {
+    logf_("ERROR: script threads: step call not redirected");
+    g_thread_vec = NULL;
+    return;
+  }
+  logf_("script threads: step call +0x%llx, thread list +0x%llx, triggers +0x%llx",
+        (unsigned long long) (st + 21 - g_base), (unsigned long long) ((BYTE *) g_thread_vec - g_base),
+        (unsigned long long) (g_triggers - g_base));
+}
+
 /* ---- server -> clients: replicate the autosave command ----
  * In coop the mission script runs only on the server.  Commands that clients must see are sent as an
  * eSceneActionCommand (net id 0x67) naming the script command; the client re-creates the command by
@@ -200,11 +407,14 @@ static int on_autosave_command(void *command)
   logf_("autosave command: network %d, thread %lu (%s)", net, (unsigned long) tid,
         tid == g_main_tid ? "main thread" : "simulation thread");
   if (!net) return 0;                          /* single player: original behaviour */
+  if (g_replicate && resumed_autosave()) return 1;
   if (InterlockedExchange(&g_in_autosave, 1)) { logf_("checkpoint: nested autosave ignored"); return 1; }
   /* The command runs inside the quant on the thread that owns the simulation: saving here captures the
    * game state at a well-defined point of the command stream.  The server then sends the command to the
    * clients, which run it (and so save) at the same point of their own stream. */
+  int thread_flags = g_replicate ? thread_before_save() : 0;
   checkpoint_save();
+  thread_after_save(thread_flags);
   if (g_replicate) replicate_command(command);
   InterlockedExchange(&g_in_autosave, 0);
   return 1;
@@ -643,6 +853,7 @@ static int on_scene_load(void *scene, void *paths)
   if (!armed) {
     /* normal mission start: run it here only to log the quant clock it leaves (reference for reloads) */
     g_last_load_reload = 0; g_alloc_logged = 0;
+    free(g_resume); g_resume = NULL; g_resume_n = 0;
     g_loader_orig(scene, NULL);
     INT32 clock = -1;
     if (g_quant_control) safe_read(g_quant_control + 0x48, &clock, sizeof clock);
@@ -694,6 +905,7 @@ static int on_scene_load(void *scene, void *paths)
   InterlockedDecrement(&g_full_scripts);
   g_ctx_logged = 0;
   if (g_full_forced != forced0) logf_("RELOAD: %ld triggers deserialized", (long) (g_full_forced - forced0));
+  if (g_is_server) threads_after_load();
   if (g_quant_control) {
     safe_read(g_quant_control + 0x48, &clock_after, sizeof clock_after);
     INT32 base = clock_after - (g_is_server ? 0 : 20);
@@ -1162,6 +1374,7 @@ static void mod_start(int kind)
     /* the dedicated server has no renderer: no save screenshot at all */
     if (install_checkpoint("coop_ckpt_srv")) { disable_save_screenshot(); disable_screenshot_view(); g_replicate = find_replication(); }
     install_reload("server", 1);
+    install_script_threads();
     install_entity_map_fix();
   }
   install_failfast_logger();

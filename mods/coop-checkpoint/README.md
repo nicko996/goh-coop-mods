@@ -78,10 +78,19 @@ host's local dedicated server) runs the DLL.
   - **Entity map:** after a reload some entity ids are missing from the game's id → entity map. Unregistering
     one would erase the map's head node (heap corruption `c0000374` when leaving the match), so that erase is
     skipped.
+  - **Running scripts:** the checkpoint keeps every running script thread (a trigger's actions in progress:
+    delays, loops, countdowns) and the reload resumes them. The thread that runs the autosave itself was missing:
+    while a statement executes the game clears the thread's current statement, and a trigger whose first actions
+    run at once isn't in the thread list yet. During the save the DLL gives it back its autosave statement (and,
+    if needed, a temporary place in the list). After a reload that thread runs the autosave again: the DLL
+    recognises it, doesn't save, starts `[coop_ckpt]/after_reload` at once and lets the rest of the trigger go on.
+- **Reload after a defeat:** a lost mission sets the game progress to 2 and the trigger fire function then does
+  nothing, so the Reload button's trigger never ran. The server's DLL hooks that function and runs the
+  `[coop_ckpt]/click_reload` trigger with the progress briefly set back to 0; its first action (the reload
+  request) runs inside the fire.
 
 ## Known limitations
 
-- A script sequence that was halfway through when the checkpoint was saved doesn't resume after a reload.
 - Checkpoints are session-only: the files stay on disk, but loading them is only automatic through
   **Reload** in the same mission.
 - All players need the same DLL version and the same data mod.

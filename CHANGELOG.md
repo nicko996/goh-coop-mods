@@ -6,6 +6,16 @@ Every mod has its own version since 2026-11-01. Release tags are `<mod>-v<versio
 Current versions: Coop Game Speed 1.0.2, Coop Checkpoint 1.0.4, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
 Historical Doctrine 1.0.0, loader 1.0.1, GOHSE bridge 1.0.0.
 
+## Coop Checkpoint 1.0.5 (unreleased)
+
+- **Reload works after a defeat.** Once a mission is lost the game stops every mission trigger, including the
+  one behind the Reload button, so after "Mission failed" > Continue the button did nothing. The host's DLL now
+  runs the reload trigger anyway.
+- **A mission trigger that saves halfway through goes on after a reload.** The script thread that runs the
+  autosave wasn't written in the checkpoint, so whatever came after a mission's autosave in the same trigger
+  (music, waypoints, the next wave, a new objective...) was lost after a reload. It is now saved and resumes right
+  after the autosave. Other running scripts (timers, countdowns, loops) were already saved and resumed.
+
 ## Coop Checkpoint 1.0.4 (2026-11-21)
 
 - Works together with **GOHSE** (Gates of Hell Script Extender). GOHSE is a `version.dll` too, so it replaces the
