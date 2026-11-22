@@ -1,5 +1,5 @@
 """
-Builds the release zips from the output of build.ps1 and of the coop_checkpoint data-mod generator.
+Builds the release zips from the output of build.ps1 and of the Historical Doctrine data generator.
 
 Usage
     python tools/package.py "<game_dir>" [<Historical Doctrine source mod folder>]
@@ -9,8 +9,8 @@ files are turned into the DLL's patches by mods/historical-doctrine/data/make_hd
 
 Steps
  1. expects build/binaries/x64/version.dll and build/binaries/x64/goh_mods/*.dll (run build.ps1 first)
- 2. generates the coop_checkpoint data mod from the game's resource packs into build/data, and the Historical
-    Doctrine patches (build/binaries/x64/goh_mods/historical_doctrine) and data mod (build/data)
+ 2. generates the Historical Doctrine patches (build/binaries/x64/goh_mods/historical_doctrine) and data mod
+    (build/data)
  3. writes build/release/goh-<mod>-v<mod version>.zip for every mod, plus goh-all-mods.zip (its
     goh_mods_readme/VERSION.txt lists the version of every mod and of the loader)
 
@@ -36,7 +36,7 @@ OUT = os.path.join(ROOT, "build", "release")
 # mod id -> (DLL name, folder with README.md and the source, source file, data mod folder name or None)
 MODS = {
     "coop-game-speed": ("coop_game_speed.dll", "mods/coop-game-speed", "coop_game_speed.c", None),
-    "coop-checkpoint": ("coop_checkpoint.dll", "mods/coop-checkpoint", "coop_checkpoint.c", "coop_checkpoint"),
+    "coop-checkpoint": ("coop_checkpoint.dll", "mods/coop-checkpoint", "coop_checkpoint.c", None),
     "loot-highlight": ("loot_highlight.dll", "mods/loot-highlight", "loot_highlight.c", None),
     "inspect-preview": ("inspect_preview.dll", "mods/inspect-preview", "inspect_preview.c", None),
     "historical-doctrine": ("historical_doctrine.dll", "mods/historical-doctrine", "historical_doctrine.c",
@@ -102,8 +102,6 @@ def main():
     for dll in ["version.dll"] + ["goh_mods/" + m[0] for m in MODS.values()]:
         if not os.path.isfile(os.path.join(BIN, dll)):
             sys.exit("missing build/binaries/x64/%s: run build.ps1 first" % dll)
-    gen = os.path.join(ROOT, "mods", "coop-checkpoint", "data", "make_coop_checkpoint_mod.py")
-    subprocess.run([sys.executable, gen, game_dir, DATA], check=True)
     hd = os.path.join(ROOT, "mods", "historical-doctrine", "data", "make_hd_data.py")
     subprocess.run([sys.executable, hd, game_dir, hd_source, os.path.join(ROOT, "build")], check=True)
     os.makedirs(OUT, exist_ok=True)

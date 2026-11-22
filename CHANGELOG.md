@@ -6,6 +6,25 @@ Every mod has its own version since 2026-11-01. Release tags are `<mod>-v<versio
 Current versions: Coop Game Speed 1.0.2, Coop Checkpoint 1.0.4, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
 Historical Doctrine 1.0.0, loader 1.0.1, GOHSE bridge 1.0.0.
 
+## Coop Checkpoint 2.0.0 (unreleased)
+
+Saving in coop now works like single player. **Every player still needs the DLL; the data mod is gone**: disable
+and delete `mods\coop_checkpoint` when you update.
+
+- **Save, Load and Restart in the host's Esc menu**, with the game's own dialogs: any name, as many saves as you
+  like, each with its screenshot. The coop load dialog lists only coop saves, single player only its own.
+- **Load any coop save**: after a defeat, days later, after restarting the game, and a save of **another mission**
+  (the host's game switches the lobby to that mission and starts it by itself).
+- **Mission autosaves** rotate in `coop_autosave1` … `coop_autosave5`, following the game's *Autosave* option.
+- Only the host saves and loads.
+- Players keep their own units after a load, and the game clock is exactly the saved one (no rounding).
+- Nothing in the missions is changed any more: the reinforcement-panel buttons, the mission patch and the
+  `[coop_ckpt]` triggers are gone, so it works in every mission, also those of other mods.
+- Deleting a coop save in the load dialog also deletes the host server's copy of it.
+- Conquest battles keep the game's own menu (single-player Conquest has no save or load in a battle either).
+- Fixed the crash when leaving a match that was loaded from a save (the game's id map of the client lost entries
+  while the save loaded).
+
 ## Coop Checkpoint 1.0.5 (unreleased)
 
 - **Reload works after a defeat.** Once a mission is lost the game stops every mission trigger, including the

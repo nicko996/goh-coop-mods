@@ -7,7 +7,7 @@ Install only the ones you want. They also work together with
 | Mod | What it does | Who needs it |
 |---|---|---|
 | [Coop Game Speed](mods/coop-game-speed/README.md) | The **Backspace** "Game speed" menu works in coop, and the whole match follows the chosen speed | **Only the host** |
-| [Coop Checkpoint](mods/coop-checkpoint/README.md) | **Save** / **Reload** buttons for mid-mission saves in coop | **Every player** in the match |
+| [Coop Checkpoint](mods/coop-checkpoint/README.md) | **Save**, **Load** and **Restart** in the host's Esc menu in coop, like single player: named saves with screenshots, mission autosaves, any coop save loads (also from another mission) | **Every player** in the match |
 | [Loot Highlight](mods/loot-highlight/README.md) | The **V** key also outlines crates, empty vehicles and other containers with items, and you can open them from there | Only you (client-side, visual) |
 | [Inspect Preview](mods/inspect-preview/README.md) | With **V** held down, hovering a corpse or container shows its inventory grid, look only | Only you (client-side, visual) |
 | [Historical Doctrine](mods/historical-doctrine/README.md) | A **Historical** doctrine in the 20 skirmish missions (only the units that were really there), compatible with other mission mods such as Spawn Menu | **Every player** in the match |
@@ -27,7 +27,6 @@ What changed in each version is in the [changelog](CHANGELOG.md).
    `C:\Program Files (x86)\Steam\steamapps\common\Call to Arms - Gates of Hell`.
    If Windows asks, overwrite `version.dll`: it's the same file in every zip. **If you use GOHSE, don't
    overwrite it**: see [Together with GOHSE](#together-with-gohse-gates-of-hell-script-extender).
-3. **Coop Checkpoint only:** start the game and enable **coop_checkpoint** in *Options › Mods*.
 
 After installing you should have:
 
@@ -35,11 +34,9 @@ After installing you should have:
 <game>\binaries\x64\version.dll                  the mod loader (shared)
 <game>\binaries\x64\goh_mods\<mod>.dll           one DLL per installed mod
 <game>\gohse\mods\goh_dll_mods\                  loads the mods when GOHSE is installed (see below), otherwise unused
-<game>\mods\coop_checkpoint\                     Coop Checkpoint only (data mod)
 ```
 
-**Uninstall a mod:** delete its DLL from `binaries\x64\goh_mods` (for Coop Checkpoint also disable or delete
-`mods\coop_checkpoint`). **Uninstall everything:** also delete `binaries\x64\version.dll`, the `goh_mods` folder
+**Uninstall a mod:** delete its DLL from `binaries\x64\goh_mods`. **Uninstall everything:** also delete `binaries\x64\version.dll`, the `goh_mods` folder
 and `gohse\mods\goh_dll_mods`.
 
 ### Together with GOHSE (Gates of Hell Script Extender)
@@ -58,10 +55,9 @@ This needs Coop Game Speed 1.0.2, Coop Checkpoint 1.0.4, Loot Highlight 1.0.3, I
 Historical Doctrine 1.0.0, or newer. Under GOHSE the mods are loaded a few seconds later than with this loader,
 right after the game has applied its mods. Made for GOHSE 0.1.2 (Lua API v1) on game version 1.069.0.
 
-> Upgrading from the old single-DLL builds ("Coop Game Speed v2 + checkpoint", build ≤ 38): the new
-> `version.dll` replaces the old one. Delete any `mods\coop_checkpoint\install` folder left by older packages.
-> Don't enable the old optional `coop_game_speed` data mod (speed buttons) together with `coop_checkpoint`,
-> because both change the same mission files.
+> Upgrading Coop Checkpoint from 1.x: version 2 needs no data mod. Disable and delete `mods\coop_checkpoint`
+> (its Save / Reload panel buttons are gone: saving and loading are in the Esc menu). Upgrading from the old
+> single-DLL builds ("Coop Game Speed v2 + checkpoint", build ≤ 38): the new `version.dll` replaces the old one.
 
 ## How it works
 
@@ -113,30 +109,17 @@ zig cc -target x86_64-windows-gnu -shared -O2 -s -Wall -Wextra -o <out>.dll <sou
 |---|---|
 | `version.dll` | `loader/version_proxy.c` |
 | `goh_mods/coop_game_speed.dll` | `mods/coop-game-speed/coop_game_speed.c` |
-| `goh_mods/coop_checkpoint.dll` | `mods/coop-checkpoint/coop_checkpoint.c` |
+| `goh_mods/coop_checkpoint.dll` | `mods/coop-checkpoint/coop_checkpoint.c` (also `-lshell32`) |
 | `goh_mods/loot_highlight.dll` | `mods/loot-highlight/loot_highlight.c` |
 | `goh_mods/inspect_preview.dll` | `mods/inspect-preview/inspect_preview.c` |
 
 Shared code is in `common/`: `goh_common.h` (signature scanning, code patching, hooks, logging, DLL entry),
 `goh_loot.h` (container filter shared by the two loot mods) and `goh_sdl_hook.h` (the hook on the game's text
-reader for mods that change files while they load, such as Coop Checkpoint and Historical Doctrine: every mod
-that uses it installs under the same mutex and calls the previous one, so they chain).
+reader for mods that change files while they load, such as Historical Doctrine: every mod that uses it installs
+under the same mutex and calls the previous one, so they chain).
 
 A mingw-w64 GCC works too (`x86_64-w64-mingw32-gcc -shared -O2 -s ...`). MSVC doesn't, because the loader
 uses GCC inline assembly for its export stubs.
-
-### Coop Checkpoint data mod
-
-The `coop_checkpoint` data mod (button icons and texts; the DLL adds the buttons to the missions while the game
-reads them) is generated from the installed game's own resource packs, so it isn't stored in the repository:
-
-```
-python mods/coop-checkpoint/data/make_coop_checkpoint_mod.py "<game folder>" [<output mods folder>]
-```
-
-It needs Python 3.8+ and Pillow for the button icons (`pip install pillow`). After changing the mission patch,
-run `python tools/test_mission_patch.py "<game folder>" [<mod folder> ...]` (needs zig): it compares the DLL's
-patch (`mods/coop-checkpoint/mission_patch.h`) with the generator's reference `patch()` on every mission.
 
 ### GOHSE bridge
 
@@ -180,7 +163,7 @@ loader/                 version.dll proxy that loads binaries\x64\goh_mods\*.dll
 loader/gohse_bridge/    GOHSE script mod that loads the same DLLs when GOHSE's version.dll is installed
 mods/historical-doctrine/  Historical Doctrine DLL + README, data/ = patch and data-mod generator
 mods/coop-game-speed/   Coop Game Speed DLL + README
-mods/coop-checkpoint/   Coop Checkpoint DLL + README, data/ = data-mod generator
+mods/coop-checkpoint/   Coop Checkpoint DLL + README
 mods/loot-highlight/    Loot Highlight DLL + README
 mods/inspect-preview/   Inspect Preview DLL + README
 tools/package.py        release zips

@@ -2,28 +2,29 @@
  * Coop Checkpoint - Gates of Hell mod DLL (goh_mods\coop_checkpoint.dll)
  * =======================================================================
  *
- * Mid-mission checkpoints in coop: "Save" writes the battle state on every PC at the same
- * simulation step, "Reload" restarts the mission from it.  EVERY player of the match needs this
- * DLL and the coop_checkpoint data mod (mission buttons and scripts, see data/make_coop_checkpoint_mod.py).
+ * Saves in coop as in single player: the host's Esc menu has Save, Load and Restart with the game's own dialogs,
+ * the missions' autosaves rotate in coop_autosave1..5, a save of any coop mission can be loaded (also after a
+ * defeat, days later, or from another mission).  EVERY player of the match needs this DLL; no data mod, no mission
+ * patch.
  *
- * Save: the mission-script command {"autosave"} (eCmd_autosave::execute) does nothing in network games.
- * In coop the mission script runs only on the dedicated server: the server's DLL saves the game state inside
- * the quant that runs the command and replicates the command to the clients (eSceneActionCommand 0x67), whose
- * DLL saves at the same point of their command stream.  Files: coop_ckpt.sav (clients) and
- * coop_ckpt_srv.sav (local server) in the profile save folder.
+ * Save: the host's menu asks its local dedicated server (shared memory "Local\goh_coop_checkpoint_<game pid>"),
+ * which saves inside its quant and sends {"achievement" {nation "cs:S<id>"}} to every client: every peer writes
+ * the game state at the same simulation step (server "coopsrv_<id>", host the chosen name, other players
+ * "coopcli_<id>"), plus "<save>.coopmeta" (mission, players' ids, lobby map).  The mission command {"autosave"}
+ * (a no-op in network games) does the same on the server.
  *
- * Reload: the mod's "Reload" button runs {"achievement" {nation coop_ckpt_reload}}, which the
- * game forwards to every client.  Each peer writes a marker file (%TEMP%\coop_checkpoint_reload_<role>.txt)
- * and, when the same mission starts again, the scene loader loads the checkpoint archive instead of the
- * mission (same path block as "load game").  The host's game leaves the match and starts it again by itself.
- * Fixes needed for a reloaded match: quant clock / master scheduler alignment, full trigger serialization
- * on the server, human player ids kept stable, entity-map unregister of ids missing after a reload.
+ * Load: "cs:L<id>" arms the load on every peer (marker %TEMP%\coop_checkpoint_reload_<role>.txt); the host leaves
+ * the match, switches the lobby to the save's mission if needed and starts it; when that mission starts the
+ * scene loader loads the save instead (same path block as "load game").  Fixes needed for a loaded match: quant
+ * clock / master scheduler alignment, full trigger serialization on the server, script threads resumed, human
+ * player ids kept, entity-map unregister of ids missing after a load.
  *
  * Log: %TEMP%\goh_coop_checkpoint_<exe name>.log
  */
 #define GOH_MOD_NAME "coop_checkpoint"
-#define GOH_MOD_VERSION "1.0.5"   /* this mod's own version (release tag <mod-id>-v<version>) */
+#define GOH_MOD_VERSION "2.0.0"   /* this mod's own version (release tag <mod-id>-v<version>) */
 #include "../../common/goh_common.h"
+#include <shlobj.h>
 
 /* ------------------------------------------------------------------ coop checkpoint: save */
 /*
@@ -51,7 +52,6 @@ typedef void *(*CreateSaveFn)(void *manager, void *path_out, const MsvcString *n
 static CreateSaveFn g_create_save;
 static BYTE *g_save_manager;
 static volatile LONG *g_save_manager_guard;   /* MSVC thread-safe static guard: 0 / -1 = not ready */
-static const char *g_checkpoint_name;         /* <= 15 chars (inline std::string) */
 static volatile LONG g_checkpoints;
 /* lazy construction of the save manager (the dedicated server never builds it: no profile) */
 typedef void (*InitThreadFn)(volatile LONG *guard);
@@ -102,21 +102,298 @@ static void remember_checkpoint_path(const char *s, unsigned long long size)
   if (n > 0 && g_ckpt_archive[n - 1] != '/' && n + 1 < sizeof g_ckpt_archive) strcat(g_ckpt_archive, "/");
 }
 
-static void checkpoint_save(void)
+static int g_is_server;
+static volatile LONG g_shot_written;    /* the current checkpoint has its screenshot */
+
+/* "@/profiles/<id>/save/" of this PC (learned from a save path) */
+static char g_save_prefix[400];
+static void learn_save_prefix(const char *path)
 {
-  if (!ensure_save_manager()) { logf_("checkpoint: save manager not available, skipped"); return; }
+  const char *s = strstr(path, "/save/");
+  if (s == NULL) return;
+  size_t n = (size_t) (s + 6 - path);
+  char tmp[400];
+  if (n + 2 >= sizeof tmp) return;
+  size_t k = 0;
+  if (path[0] != '@') tmp[k++] = '@';
+  memcpy(tmp + k, path, n);
+  tmp[k + n] = 0;
+  if (strcmp(tmp, g_save_prefix) != 0) {
+    strcpy(g_save_prefix, tmp);
+    logf_("saves: profile save folder '%s'", g_save_prefix);
+  }
+}
+
+/* The profile folder is the Steam account id (SteamID64 - 76561197960265728): known from the start of the game,
+ * so loading works without a save made in this session (and on every player's PC). */
+static DWORD WINAPI steam_prefix_thread(LPVOID unused)
+{
+  (void) unused;
+  for (int i = 0; i < 240 && strstr(g_save_prefix, "profiles/") == NULL; i++) {
+    HMODULE m = GetModuleHandleW(L"steam_api64.dll");
+    if (m) {
+      typedef void *(*UserFn)(void);
+      typedef unsigned long long (*IdFn)(void *user);
+      UserFn su = (UserFn) (void *) GetProcAddress(m, "SteamAPI_SteamUser_v021");
+      IdFn gid = (IdFn) (void *) GetProcAddress(m, "SteamAPI_ISteamUser_GetSteamID");
+      void *u = su ? su() : NULL;
+      unsigned long long id = (u && gid) ? gid(u) : 0;
+      if (id > 76561197960265728ULL && id < 76561197960265728ULL + 0x100000000ULL) {
+        char p[64];
+        snprintf(p, sizeof p, "@/profiles/%lu/save/", (unsigned long) (id - 76561197960265728ULL));
+        learn_save_prefix(p);
+        return 0;
+      }
+    }
+    Sleep(500);
+  }
+  return 0;
+}
+
+/* Save::ScanSaves(manager): lists the profile's saves and mounts their archives.  A save written by an earlier run
+ * of the game is not reachable ("File not found ... /map.scn") until a scan has run in this process: the dedicated
+ * server never scans, a client only when its load dialog opens.  Every peer scans before a load. */
+typedef void (*ScanSavesFn)(void *manager);
+static ScanSavesFn g_scan_saves;
+static int ensure_save_manager(void);
+static BYTE *find_function_using_string(const char *s)
+{
+  size_t len = strlen(s) + 1;
+  BYTE *str = NULL;
+  for (SIZE_T i = 0; i + len < g_image_size; i++)
+    if (g_base[i] == (BYTE) s[0] && memcmp(g_base + i, s, len) == 0) { str = g_base + i; break; }
+  if (str == NULL) return NULL;
+  for (BYTE *p = g_text; p + 7 < g_text + g_text_size; p++) {
+    if (p[0] != 0x48 || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;     /* lea r64,[rip+disp32] */
+    if (p + 7 + *(INT32 *) (p + 3) != str) continue;
+    BYTE *f = p;
+    while (f > g_text && !(f[-1] == 0xCC && f[-2] == 0xCC)) f--;           /* back to the int3 padding */
+    return f;
+  }
+  return NULL;
+}
+static void scan_saves(void)
+{
+  if (g_scan_saves == NULL || !ensure_save_manager()) return;
+  g_scan_saves(g_save_manager);
+  logf_("saves: save folder scanned (archives mounted)");
+}
+
+/* does the save "<prefix><name>/" (VFS "@/profiles/<id>/save/") exist on disk?  Documents\My Games\gates of hell */
+static int save_file_exists(const char *archive)
+{
+  const char *p = strstr(archive, "profiles/");
+  if (p == NULL) return 0;
+  wchar_t docs[MAX_PATH];
+  if (FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs))) return 0;
+  wchar_t path[MAX_PATH * 2];
+  int k = swprintf(path, MAX_PATH * 2, L"%ls\\My Games\\gates of hell\\", docs);
+  for (; *p && k < MAX_PATH * 2 - 8; p++) path[k++] = (wchar_t) (*p == '/' ? '\\' : (BYTE) *p);
+  while (k > 0 && path[k - 1] == L'\\') k--;
+  path[k] = 0;
+  wcscat(path, L".sav");
+  DWORD a = GetFileAttributesW(path);
+  if (a == INVALID_FILE_ATTRIBUTES) logf_("saves: '%ls' not found", path);
+  return a != INVALID_FILE_ATTRIBUTES;
+}
+
+/* the host's coop saves (names, one per line) in "<profile>\save\coop_saves.txt": the load / save lists of a
+ * coop match show only these, single player hides them */
+static int registry_path(wchar_t *out, size_t cap)
+{
+  const char *p = strstr(g_save_prefix, "profiles/");
+  wchar_t docs[MAX_PATH];
+  if (p == NULL || FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs))) return 0;
+  int k = swprintf(out, cap, L"%ls\\My Games\\gates of hell\\", docs);
+  for (; *p && k < (int) cap - 20; p++) out[k++] = (wchar_t) (*p == '/' ? '\\' : (BYTE) *p);
+  out[k] = 0;
+  wcscat(out, L"coop_saves.txt");
+  return 1;
+}
+static int registry_has(const char *name)
+{
+  wchar_t path[MAX_PATH * 2];
+  if (!registry_path(path, MAX_PATH * 2)) return 0;
+  FILE *f = _wfopen(path, L"r");
+  if (f == NULL) return 0;
+  char line[160];
+  int found = 0;
+  while (!found && fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    found = _stricmp(line, name) == 0;
+  }
+  fclose(f);
+  return found;
+}
+static void registry_add(const char *name)
+{
+  if (registry_has(name)) return;
+  wchar_t path[MAX_PATH * 2];
+  if (!registry_path(path, MAX_PATH * 2)) { logf_("ERROR: saves: coop save list path unknown"); return; }
+  FILE *f = _wfopen(path, L"a");
+  if (f == NULL) { logf_("ERROR: saves: coop save list not writable"); return; }
+  fprintf(f, "%s\n", name);
+  fclose(f);
+}
+
+/* a coop save deleted in the game's dialog (its <name>.sav is gone): forget it and delete what belongs to it on this
+ * PC (its metadata, the local server's copy "coopsrv_<id>" and that copy's metadata).  Host, at every list scan. */
+static void save_folder_path(const char *file, const wchar_t *ext, wchar_t *out, size_t cap);
+static unsigned save_hash(const char *s);
+static void registry_prune(void)
+{
+  wchar_t path[MAX_PATH * 2], tmp[MAX_PATH * 2 + 8];
+  if (!registry_path(path, MAX_PATH * 2)) return;
+  FILE *f = _wfopen(path, L"r");
+  if (f == NULL) return;
+  char kept[64][160];
+  int n = 0, dropped = 0;
+  char line[160];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (line[0] == 0) continue;
+    wchar_t sav[MAX_PATH * 2];
+    save_folder_path(line, L".sav", sav, MAX_PATH * 2);
+    if (sav[0] == 0 || GetFileAttributesW(sav) != INVALID_FILE_ATTRIBUTES) {
+      if (n < 64) strcpy(kept[n++], line);
+      else { fclose(f); return; }   /* long list: left as it is */
+      continue;
+    }
+    char srv[40];
+    snprintf(srv, sizeof srv, "coopsrv_%08x", save_hash(line));
+    const char *names[2] = { line, srv };
+    for (int i = 0; i < 2; i++) {
+      wchar_t q[MAX_PATH * 2];
+      save_folder_path(names[i], L".coopmeta", q, MAX_PATH * 2);
+      if (q[0]) DeleteFileW(q);
+      if (i == 1) { save_folder_path(names[i], L".sav", q, MAX_PATH * 2); if (q[0]) DeleteFileW(q); }
+    }
+    logf_("saves: coop save '%s' was deleted: its server copy and metadata removed", line);
+    dropped++;
+  }
+  fclose(f);
+  if (dropped == 0) return;
+  swprintf(tmp, MAX_PATH * 2 + 8, L"%ls.tmp", path);
+  f = _wfopen(tmp, L"w");
+  if (f == NULL) return;
+  for (int i = 0; i < n; i++) fprintf(f, "%s\n", kept[i]);
+  int ok = fflush(f) == 0;
+  fclose(f);
+  if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(tmp);
+}
+
+/* ---- per-save metadata: "<save>.coopmeta" next to "<save>.sav" (every peer, for its own copy) ----
+ * line "mission <scene mission path>", line "players <start id> <count>" (the normal start of that mission).
+ * A save can then be loaded from another mission: every peer arms the reload for the save's mission and its ids. */
+static void save_folder_path(const char *file, const wchar_t *ext, wchar_t *out, size_t cap)
+{
+  const char *p = strstr(g_save_prefix, "profiles/");
+  wchar_t docs[MAX_PATH];
+  out[0] = 0;
+  if (p == NULL || strpbrk(file, "/\\:") != NULL || FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs))) return;
+  int k = swprintf(out, cap, L"%ls\\My Games\\gates of hell\\", docs);
+  for (; *p && k < (int) cap - 200; p++) out[k++] = (wchar_t) (*p == '/' ? '\\' : (BYTE) *p);
+  for (const char *q = file; *q && k < (int) cap - 16; q++) out[k++] = (wchar_t) (BYTE) *q;
+  out[k] = 0;
+  wcscat(out, ext);
+}
+static int meta_path(const char *file, wchar_t *out, size_t cap)
+{
+  const char *p = strstr(g_save_prefix, "profiles/");
+  wchar_t docs[MAX_PATH];
+  if (p == NULL || strpbrk(file, "/\\:") != NULL || FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs))) return 0;
+  int k = swprintf(out, cap, L"%ls\\My Games\\gates of hell\\", docs);
+  for (; *p && k < (int) cap - 200; p++) out[k++] = (wchar_t) (*p == '/' ? '\\' : (BYTE) *p);
+  for (const char *q = file; *q && k < (int) cap - 12; q++) out[k++] = (wchar_t) (BYTE) *q;
+  out[k] = 0;
+  wcscat(out, L".coopmeta");
+  return 1;
+}
+/* the save name of an archive "<prefix><name>/" */
+static void archive_file(const char *archive, char *out, size_t cap)
+{
+  const char *s = strstr(archive, "/save/");
+  s = s ? s + 6 : archive;
+  size_t n = strcspn(s, "/");
+  if (n >= cap) n = cap - 1;
+  memcpy(out, s, n);
+  out[n] = 0;
+}
+static void write_meta(const char *file, const char *mission, int base, int count, const char *map)
+{
+  wchar_t path[MAX_PATH * 2], tmp[MAX_PATH * 2 + 8];
+  if (!meta_path(file, path, MAX_PATH * 2) || mission[0] == 0) { logf_("ERROR: saves: metadata of '%s' not written", file); return; }
+  swprintf(tmp, MAX_PATH * 2 + 8, L"%ls.tmp", path);
+  FILE *f = _wfopen(tmp, L"w");
+  if (f == NULL) { logf_("ERROR: saves: metadata of '%s' not writable", file); return; }
+  fprintf(f, "mission %s\n", mission);
+  if (base >= 0 && count > 0) fprintf(f, "players %d %d\n", base, count);
+  if (map && map[0]) fprintf(f, "map %s\n", map);
+  int ok = fflush(f) == 0;
+  fclose(f);
+  if (ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    logf_("saves: '%s' is a save of '%s' (players after %d, %d)", file, mission, base, count);
+  else { DeleteFileW(tmp); logf_("ERROR: saves: metadata of '%s' not saved", file); }
+}
+static int read_meta(const char *file, char *mission, size_t cap, int *base, int *count)
+{
+  wchar_t path[MAX_PATH * 2];
+  mission[0] = 0; *base = -1; *count = 0;
+  if (!meta_path(file, path, MAX_PATH * 2)) return 0;
+  FILE *f = _wfopen(path, L"r");
+  if (f == NULL) return 0;
+  char line[600];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (strncmp(line, "mission ", 8) == 0 && strlen(line + 8) < cap) strcpy(mission, line + 8);
+    else if (strncmp(line, "players ", 8) == 0 && sscanf(line + 8, "%d %d", base, count) != 2) { *base = -1; *count = 0; }
+  }
+  fclose(f);
+  if (*base < 0 || *base >= 0x12 || *count <= 0) { *base = -1; *count = 0; }
+  return mission[0] != 0;
+}
+/* the lobby map ("<mission>:<n>") in a host's save metadata */
+static int read_meta_map(const char *file, char *map, size_t cap)
+{
+  wchar_t path[MAX_PATH * 2];
+  map[0] = 0;
+  if (!meta_path(file, path, MAX_PATH * 2)) return 0;
+  FILE *f = _wfopen(path, L"r");
+  if (f == NULL) return 0;
+  char line[600];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (strncmp(line, "map ", 4) == 0 && strlen(line + 4) < cap) strcpy(map, line + 4);
+  }
+  fclose(f);
+  return map[0] != 0;
+}
+
+static void save_meta_now(const char *file);
+static int checkpoint_save_as(const char *save_name)
+{
+  if (!ensure_save_manager()) { logf_("checkpoint: save manager not available, skipped"); return 0; }
   INT32 clock = 0;
   if (g_quant_control) safe_read(g_quant_control + 0x48, &clock, sizeof clock);
+  /* the name is a const std::string& for CreateSave: an inline buffer (<= 15 chars) or our own heap block,
+   * only read by the game */
   MsvcString name;
   memset(&name, 0, sizeof name);
-  size_t len = strlen(g_checkpoint_name);
-  memcpy(name.u.buf, g_checkpoint_name, len);
+  size_t len = strlen(save_name);
+  char *heap = NULL;
+  if (len <= 15) { memcpy(name.u.buf, save_name, len); name.cap = 15; }
+  else {
+    heap = (char *) malloc(len + 1);
+    if (heap == NULL) return 0;
+    memcpy(heap, save_name, len + 1);
+    name.u.ptr = heap;
+    name.cap = len;
+  }
   name.size = len;
-  name.cap = 15;
   BYTE *path = (BYTE *) calloc(1, 0x80);     /* save path object (0x28 bytes); leaked on purpose */
-  if (path == NULL) return;
+  if (path == NULL) { free(heap); return 0; }
   logf_("checkpoint #%ld: saving '%s' at quant clock %d", (long) InterlockedIncrement(&g_checkpoints),
-        g_checkpoint_name, (int) clock);
+        save_name, (int) clock);
   ULONGLONG t0 = GetTickCount64();
   LONG forced0 = g_full_forced;
   InterlockedIncrement(&g_full_scripts);
@@ -126,7 +403,9 @@ static void checkpoint_save(void)
   void *exec_thread = g_exec_thread ? *g_exec_thread : NULL;
   if (g_exec_thread) *g_exec_thread = NULL;
   g_busy_tid = GetCurrentThreadId(); g_busy_what = "checkpoint save"; g_busy_since = GetTickCount64();
+  g_shot_written = 0;
   g_create_save(g_save_manager, path, &name);
+  g_shot_written = 0;
   g_busy_since = 0;
   if (g_exec_thread) *g_exec_thread = exec_thread;
   InterlockedDecrement(&g_full_scripts);
@@ -136,7 +415,14 @@ static void checkpoint_save(void)
   const char *s = p->cap > 15 ? p->u.ptr : p->u.buf;
   logf_("checkpoint written in %llu ms: %.200s", (unsigned long long) (GetTickCount64() - t0),
         (p->size > 0 && p->size < 400) ? s : "?");
-  if (p->size > 0 && p->size < 400) remember_checkpoint_path(s, p->size);
+  free(heap);
+  if (p->size > 0 && p->size < 400) {
+    remember_checkpoint_path(s, p->size);
+    learn_save_prefix(g_ckpt_archive);
+    save_meta_now(save_name);
+    return 1;
+  }
+  return 0;
 }
 
 /* ---- script threads in checkpoints (dedicated server) ----
@@ -149,18 +435,13 @@ static void checkpoint_save(void)
  *    waypoints, the next waves...).  During our save the thread gets its autosave statement back (recorded by a
  *    redirect of the step's execute call) and, if needed, a temporary place at the end of the vector.  After a
  *    reload it resumes at that statement: the DLL recognises the repeated autosave (same restored thread, same
- *    statement), does not save again, and runs [coop_ckpt]/after_reload at once (the resumed thread then clears
- *    the "restored" marks, which that trigger waits for).
+ *    statement) and does not save again.
  *  - nothing else: delays and loops of the other threads were already in the server's checkpoints (since the
  *    script-thread global is cleared during the save). */
 typedef char (*StmtExecFn)(void *stmt);
 static StmtExecFn g_stmt_exec_orig;
 static void *volatile g_cur_thread, *volatile g_cur_stmt;   /* statement being executed and its thread */
 static BYTE *volatile *g_thread_vec;   /* eManager vector: [0] begin, [1] end, [2] capacity (void * items) */
-static BYTE *g_triggers;               /* trigger container: Helper::eTrigger * vector at +0x20 / +0x28 */
-typedef void (*FireFn)(void *trigger, char on);
-static FireFn g_fire_orig;
-static volatile LONG *g_game_progress; /* "GameProgress": 0 running, 1 won, 2 lost (no trigger fires) */
 static void **g_resume;                /* after a reload: (thread, current statement) pairs of the restored threads */
 static int g_resume_n;
 
@@ -183,16 +464,6 @@ static const char *thread_name(BYTE *thread, char *buf, size_t cap)
   if (!safe_read(thread + 0x18, &trigger, sizeof trigger)) return buf;
   if (trigger == NULL) { snprintf(buf, cap, "(waypoint)"); return buf; }
   return msvc_cstr((const MsvcString *) (trigger + 0x100), buf, cap);
-}
-
-static BYTE *find_trigger(const char *name)
-{
-  if (g_triggers == NULL) return NULL;
-  BYTE **it = *(BYTE ***) (g_triggers + 0x20), **end = *(BYTE ***) (g_triggers + 0x28);
-  char buf[128];
-  for (; it != NULL && it < end; it++)
-    if (strcmp(msvc_cstr((const MsvcString *) (*it + 0x100), buf, sizeof buf), name) == 0) return *it;
-  return NULL;
 }
 
 /* before the server's checkpoint: give the running thread its autosave statement back.  Returns flags for
@@ -267,32 +538,9 @@ static int resumed_autosave(void)
     char name[128];
     logf_("RELOAD: thread of '%s' resumed at its autosave: not saved again, the rest of its actions follows",
           thread_name(thr, name, sizeof name));
-    BYTE *t = find_trigger("[coop_ckpt]/after_reload");
-    if (t != NULL && g_fire_orig != NULL) {
-      g_fire_orig(t, 1);
-      logf_("RELOAD: [coop_ckpt]/after_reload started (on %d)", (int) t[0x130]);
-    } else
-      logf_("RELOAD: [coop_ckpt]/after_reload not found: left to its own condition");
     return 1;
   }
   return 0;
-}
-
-/* Helper::eTrigger fire (1.067 0x7aa440, 1.069 0x7c5c30): does nothing once GameProgress is 2 (mission
- * failed), so after a defeat the Reload button was dead.  Our reload trigger is fired anyway: its first
- * action (the reload request) runs at once, inside the fire. */
-static int on_trigger_fire(void *trigger, void *on)
-{
-  if ((BYTE) (ULONG_PTR) on == 0 || g_game_progress == NULL || *g_game_progress != 2) return 0;
-  char name[128];
-  msvc_cstr((const MsvcString *) ((BYTE *) trigger + 0x100), name, sizeof name);
-  if (strcmp(name, "[coop_ckpt]/click_reload") != 0) return 0;
-  logf_("reload requested after the mission was lost: reload trigger run anyway");
-  LONG progress = *g_game_progress;
-  *g_game_progress = 0;
-  g_fire_orig(trigger, 1);
-  *g_game_progress = progress;
-  return 1;
 }
 
 /* step: mov [rsi+28h],rbp; mov rcx,rbx; mov rdi,[rip+current]; mov [rip+current],rsi; call <execute>;
@@ -304,46 +552,26 @@ static const int SIG_THREAD_STEP_EXEC[] = {
 static const int SIG_THREADS_SAVE[] = {
   0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x1D,W,W,W,W,0x48,0x8B,
   0xF1,0x48,0x8B,0x3D,W,W,W,W,0x48,0x3B,0xDF,0x74,W,0x48,0x8B,0x0B,0x48,0x83,0x79,0x28,0x00,0x74,W,0x48,0x8B,0xD6,0xE8 };
-/* thread loader: lea rdx,[rbp-80h]; lea rcx,[rip+triggers]; call <find by name>; mov [r13+18h],rax;
- * mov rcx,[rax+0B8h] */
-static const int SIG_TRIGGER_LOOKUP[] = {
-  0x48,0x8D,0x55,0x80,0x48,0x8D,0x0D,W,W,W,W,0xE8,W,W,W,W,0x49,0x89,0x45,0x18,0x48,0x8B,0x88,0xB8,0x00,0x00,0x00 };
-/* fire: push rbx; sub rsp,60h; cmp byte [rcx+131h],0; mov rbx,rcx; jne; cmp dword [rip+GameProgress],2; je;
- *       cmp [rcx+130h],dl */
-static const int SIG_TRIGGER_FIRE[] = {
-  0x40,0x53,0x48,0x83,0xEC,0x60,0x80,0xB9,0x31,0x01,0x00,0x00,0x00,0x48,0x8B,0xD9,0x0F,0x85,W,W,W,W,
-  0x83,0x3D,W,W,W,W,0x02,0x0F,0x84,W,W,W,W,0x38,0x91,0x30,0x01,0x00,0x00 };
-
 static void install_script_threads(void)
 {
-  BYTE *st = NULL, *sv = NULL, *lk = NULL, *fi = NULL;
+  BYTE *st = NULL, *sv = NULL;
   int n1 = scan(SIG_THREAD_STEP_EXEC, COUNT(SIG_THREAD_STEP_EXEC), &st);
   int n2 = scan(SIG_THREADS_SAVE, COUNT(SIG_THREADS_SAVE), &sv);
-  int n3 = scan(SIG_TRIGGER_LOOKUP, COUNT(SIG_TRIGGER_LOOKUP), &lk);
-  int n4 = scan(SIG_TRIGGER_FIRE, COUNT(SIG_TRIGGER_FIRE), &fi);
-  if (n4 == 1) {
-    g_game_progress = (volatile LONG *) (fi + 29 + *(INT32 *) (fi + 24));
-    if (install_entry_hook(fi, 6, on_trigger_fire, (void **) &g_fire_orig, "reload: trigger fire (Reload after a defeat)"))
-      logf_("reload: game progress at +0x%llx", (unsigned long long) ((BYTE *) g_game_progress - g_base));
-  } else
-    logf_("ERROR: reload: trigger fire signature matches %d: no Reload after a defeat", n4);
-  if (n1 != 1 || n2 != 1 || n3 != 1 || g_exec_thread == NULL) {
-    logf_("ERROR: script threads: step %d, save %d, trigger lookup %d matches, thread global %s: "
-          "actions after an autosave are not kept", n1, n2, n3, g_exec_thread ? "ok" : "missing");
+  if (n1 != 1 || n2 != 1 || g_exec_thread == NULL) {
+    logf_("ERROR: script threads: step %d, save %d matches, thread global %s: "
+          "actions after an autosave are not kept", n1, n2, g_exec_thread ? "ok" : "missing");
     return;
   }
   BYTE *cur = st + 14 + *(INT32 *) (st + 10);
   if (cur != (BYTE *) g_exec_thread) { logf_("ERROR: script threads: unexpected current-thread global"); return; }
   g_thread_vec = (BYTE *volatile *) (sv + 22 + *(INT32 *) (sv + 18));
-  g_triggers = lk + 11 + *(INT32 *) (lk + 7);
   if (!redirect_call(st + 21, (void *) on_stmt_exec, (void **) &g_stmt_exec_orig)) {
     logf_("ERROR: script threads: step call not redirected");
     g_thread_vec = NULL;
     return;
   }
-  logf_("script threads: step call +0x%llx, thread list +0x%llx, triggers +0x%llx",
-        (unsigned long long) (st + 21 - g_base), (unsigned long long) ((BYTE *) g_thread_vec - g_base),
-        (unsigned long long) (g_triggers - g_base));
+  logf_("script threads: step call +0x%llx, thread list +0x%llx",
+        (unsigned long long) (st + 21 - g_base), (unsigned long long) ((BYTE *) g_thread_vec - g_base));
 }
 
 /* ---- server -> clients: replicate the autosave command ----
@@ -396,7 +624,225 @@ static void replicate_command(void *command)
     typedef void (*DestroyFn)(void *self, int heap);
     ((DestroyFn) (*(void ***) holder)[4])(holder, (BYTE *) holder != cmd + 0x28);
   }
-  logf_("checkpoint: autosave command sent to the clients");
+  char nm[64];
+  const char *(*name_of)(void *) = (const char *(*)(void *)) (*(void ***) command)[1];
+  safe_read(name_of(command), nm, sizeof nm - 1);
+  nm[sizeof nm - 1] = 0;
+  logf_("checkpoint: '%s' command sent to the clients", nm);
+}
+
+static void arm_reload(void);
+static void auto_restart_request(void);
+static char g_fallback_mission[300];   /* mission of a save without metadata (from the host's load dialog) */
+static char g_switch_map[300];         /* host: lobby map "<mission>:<n>" of the save being loaded */
+
+/* ---- server -> every client: a short text in an achievement command ----
+ * The save / load requests of the host's menu reach the clients as {"achievement" {nation "cs:S<id>"}} (save) or
+ * "cs:L<id>" (load): the command is made by the game's own script-command factory (by name, as the clients do
+ * when they receive one), its nation std::string (+0x18, inline up to 15 chars) is set and the command is sent
+ * like the autosave one, so every client runs it at the same point of its command stream.  Our hook on
+ * eCmd_achievement::execute takes it on the clients (a network game unlocks nothing anyway). */
+typedef void *(*CmdFactoryFn)(const MsvcString *name, int flags);
+static CmdFactoryFn g_cmd_factory;
+/* eSceneActionCommand reader: xor edx,edx; lea rcx,[rsp+30h]; movzx r15d,byte [rax]; call <factory>;
+ * mov r14,rax; test rax,rax */
+static const int SIG_CMD_FACTORY_CALL[] = {
+  0x33,0xD2,0x48,0x8D,0x4C,0x24,0x30,0x44,0x0F,0xB6,0x38,0xE8,W,W,W,W,0x4C,0x8B,0xF0,0x48,0x85,0xC0 };
+
+static int send_text_to_clients(const char *text)
+{
+  size_t len = strlen(text);
+  if (g_cmd_factory == NULL || !g_replicate || len > 15) { logf_("ERROR: saves: cannot send '%s' to the clients", text); return 0; }
+  MsvcString n;
+  memset(&n, 0, sizeof n);
+  memcpy(n.u.buf, "achievement", 12);
+  n.size = 11;
+  n.cap = 15;
+  BYTE *cmd = (BYTE *) g_cmd_factory(&n, 0);
+  if (cmd == NULL) { logf_("ERROR: saves: achievement command not created"); return 0; }
+  MsvcString *nation = (MsvcString *) (cmd + 0x18);
+  if (nation->cap != 15 || nation->size != 0) logf_("WARNING: saves: unexpected new achievement command (cap %llu)", nation->cap);
+  memcpy(nation->u.buf, text, len + 1);
+  nation->size = len;
+  nation->cap = 15;
+  replicate_command(cmd);
+  logf_("saves: '%s' sent to the clients", text);
+  typedef void (*DtorFn)(void *self, int flags);
+  ((DtorFn) (*(void ***) cmd)[0])(cmd, 1);
+  return 1;
+}
+
+/* ---- host game <-> its local dedicated server: shared memory "Local\goh_coop_checkpoint_<game pid>" ----
+ * Only the host saves and loads: its menu writes a request, the local server (started with -owner <game pid>)
+ * runs it inside its next quant. */
+typedef struct {
+  volatile LONG seq;        /* request number (game) */
+  volatile LONG op;         /* 1 save, 2 load */
+  char name[128];           /* save name chosen in the menu */
+  char prefix[400];           /* "@/profiles/<id>/save/" of the host */
+  char mission[300];          /* load: the save's lobby map "<mission>:<n>" (for saves without metadata) */
+  volatile LONG done_seq;   /* last request handled (server) */
+  volatile LONG result;     /* 1 ok, 0 failed (server) */
+  volatile LONG server_pid; /* the local dedicated server connected to this game (0 = none) */
+} CkptIpc;
+enum { IPC_SAVE = 1, IPC_LOAD = 2 };
+static CkptIpc *g_ipc;
+static LONG g_ipc_seen;
+
+static unsigned save_hash(const char *s)
+{
+  unsigned h = 2166136261u;
+  for (; *s; s++) { h ^= (BYTE) *s; h *= 16777619u; }
+  return h;
+}
+
+static DWORD owner_pid(void)
+{
+  const wchar_t *cl = GetCommandLineW();
+  const wchar_t *o = wcsstr(cl, L"-owner");
+  if (o == NULL) return 0;
+  o += 6;
+  while (*o == L' ' || *o == L'\t' || *o == L'"') o++;
+  return (DWORD) wcstoul(o, NULL, 10);
+}
+
+static void ipc_create(void)   /* game client */
+{
+  wchar_t nm[96];
+  swprintf(nm, 96, L"Local\\goh_coop_checkpoint_%lu", (unsigned long) GetCurrentProcessId());
+  HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(CkptIpc), nm);
+  if (h == NULL) { logf_("ERROR: saves: shared memory not created (%lu)", GetLastError()); return; }
+  g_ipc = (CkptIpc *) MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CkptIpc));
+  if (g_ipc) logf_("saves: shared memory for the local server ready");
+}
+
+static DWORD WINAPI ipc_open_thread(LPVOID unused)   /* dedicated server */
+{
+  (void) unused;
+  DWORD pid = owner_pid();
+  if (pid == 0) { logf_("saves: no -owner on the command line: host menu saves disabled"); return 0; }
+  wchar_t nm[96];
+  swprintf(nm, 96, L"Local\\goh_coop_checkpoint_%lu", (unsigned long) pid);
+  for (int i = 0; i < 600 && g_ipc == NULL; i++) {
+    HANDLE h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, nm);
+    if (h != NULL) {
+      CkptIpc *p = (CkptIpc *) MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CkptIpc));
+      if (p) {
+        g_ipc_seen = p->seq;
+        p->server_pid = (LONG) GetCurrentProcessId();
+        MemoryBarrier();
+        g_ipc = p;
+        logf_("saves: connected to the host game (pid %lu)", (unsigned long) pid);
+      }
+      break;
+    }
+    Sleep(1000);
+  }
+  return 0;
+}
+
+/* server, inside the quant: run the host's request */
+static void server_poll_ipc(void)
+{
+  CkptIpc *ipc = g_ipc;
+  if (ipc == NULL) return;
+  LONG s = ipc->seq;
+  if (s == g_ipc_seen) return;
+  g_ipc_seen = s;
+  MemoryBarrier();
+  char name[128], prefix[400];
+  memcpy(name, ipc->name, sizeof name); name[sizeof name - 1] = 0;
+  memcpy(prefix, ipc->prefix, sizeof prefix); prefix[sizeof prefix - 1] = 0;
+  LONG op = ipc->op;
+  if (prefix[0]) learn_save_prefix(prefix);
+  unsigned h = save_hash(name);
+  int ok = 0;
+  char text[16], file[40];
+  snprintf(file, sizeof file, "coopsrv_%08x", h);
+  if (g_mission_path[0] == 0) logf_("saves: request %ld ignored: no mission running", (long) s);
+  else if (op == IPC_SAVE) {
+    logf_("saves: host saves '%s' (server copy '%s')", name, file);
+    ok = checkpoint_save_as(file);
+    snprintf(text, sizeof text, "cs:S%08x", h);
+    if (ok) ok = send_text_to_clients(text);
+  } else if (op == IPC_LOAD) {
+    char archive[512];
+    snprintf(archive, sizeof archive, "%s%s/", prefix[0] ? prefix : g_save_prefix, file);
+    logf_("saves: host loads '%s' (server copy '%s')", name, archive);
+    scan_saves();
+    if (save_file_exists(archive)) {
+      strcpy(g_ckpt_archive, archive);
+      char m[300];
+      memcpy(m, ipc->mission, sizeof m); m[sizeof m - 1] = 0;
+      char *colon = strrchr(m, ':');
+      if (colon && strchr(m, '/') && colon > strrchr(m, '/')) *colon = 0;
+      strcpy(g_fallback_mission, m);
+      arm_reload();
+      g_fallback_mission[0] = 0;
+      snprintf(text, sizeof text, "cs:L%08x", h);
+      ok = send_text_to_clients(text);
+    } else
+      logf_("saves: '%s' is not a coop save of this host (no server copy): not loaded", name);
+  }
+  ipc->result = ok;
+  MemoryBarrier();
+  ipc->done_seq = s;
+}
+
+/* Helper::Thread::eManager event handler (vtable slot 1): the scene quant event comes here on the simulation
+ * thread, after every script thread stepped: the point where the host's requests are run. */
+typedef void (*MgrEventFn)(void *self, void *event);
+static MgrEventFn g_mgr_event_orig;
+static void on_mgr_event(void *self, void *event)
+{
+  g_mgr_event_orig(self, event);
+  server_poll_ipc();
+}
+
+static void install_server_requests(void)
+{
+  BYTE *at = NULL;
+  int n = scan(SIG_CMD_FACTORY_CALL, COUNT(SIG_CMD_FACTORY_CALL), &at);
+  if (n != 1) { logf_("ERROR: saves: command factory signature matches %d", n); return; }
+  g_cmd_factory = (CmdFactoryFn) call_target(at + 11);
+  void **vt = find_vtable(".?AUeManager@Thread@Helper@@");
+  if (vt == NULL || !replace_slot(vt, 1, (void *) on_mgr_event, (void **) &g_mgr_event_orig)) {
+    logf_("ERROR: saves: script thread manager not hooked");
+    return;
+  }
+  logf_("saves: command factory +0x%llx, requests run in the thread manager quant (+0x%llx)",
+        (unsigned long long) ((BYTE *) g_cmd_factory - g_base), (unsigned long long) ((BYTE *) g_mgr_event_orig - g_base));
+  HANDLE th = CreateThread(NULL, 0, ipc_open_thread, NULL, 0, NULL);
+  if (th) CloseHandle(th);
+}
+
+#define AUTOSAVE_SLOTS 5
+/* the host's "Autosave" option (Options > Game): "{autosave}" in the {game} block of the profile's options.set
+ * (the server runs on the host's PC with the same profile) */
+static int autosave_enabled(void)
+{
+  const char *p = strstr(g_save_prefix, "profiles/");
+  wchar_t docs[MAX_PATH], path[MAX_PATH * 2];
+  if (p == NULL || FAILED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, docs))) return 1;
+  int k = swprintf(path, MAX_PATH * 2, L"%ls\\My Games\\gates of hell\\", docs);
+  const char *end = strstr(p, "/save/");
+  for (; *p && p < end && k < MAX_PATH * 2 - 20; p++) path[k++] = (wchar_t) (*p == '/' ? '\\' : (BYTE) *p);
+  path[k] = 0;
+  wcscat(path, L"\\options.set");
+  FILE *f = _wfopen(path, L"r");
+  if (f == NULL) return 1;
+  char line[256];
+  int on = 1;
+  while (fgets(line, sizeof line, f)) {
+    const char *a = strstr(line, "{autosave");
+    if (a == NULL) continue;
+    a += 9;
+    while (*a == ' ' || *a == '\t') a++;
+    on = !(*a == '0');
+    break;
+  }
+  fclose(f);
+  return on;
 }
 
 /* called by the stub at the start of eCmd_autosave::execute; returns 1 = handled (skip original) */
@@ -407,15 +853,27 @@ static int on_autosave_command(void *command)
   logf_("autosave command: network %d, thread %lu (%s)", net, (unsigned long) tid,
         tid == g_main_tid ? "main thread" : "simulation thread");
   if (!net) return 0;                          /* single player: original behaviour */
-  if (g_replicate && resumed_autosave()) return 1;
+  (void) command;
+  if (strncmp(g_mission_path, "single/", 7) != 0) return 0;   /* not a coop mission (Conquest): the game's no-op */
+  if (!g_replicate) return 1;                  /* clients run no mission script; the server tells them what to save */
+  if (resumed_autosave()) return 1;
+  if (!autosave_enabled()) { logf_("saves: mission autosave skipped (autosave is off in the host's options)"); return 1; }
   if (InterlockedExchange(&g_in_autosave, 1)) { logf_("checkpoint: nested autosave ignored"); return 1; }
   /* The command runs inside the quant on the thread that owns the simulation: saving here captures the
-   * game state at a well-defined point of the command stream.  The server then sends the command to the
-   * clients, which run it (and so save) at the same point of their own stream. */
-  int thread_flags = g_replicate ? thread_before_save() : 0;
-  checkpoint_save();
+   * game state at a well-defined point of the command stream.  The clients then get "cs:S<id>" and save at the
+   * same point of their own stream.  Like single player, the mission's autosaves rotate over 5 slots
+   * ("coop_autosave1".."5" on the host), apart from the saves made in the menu. */
+  static LONG slot;
+  char name[32], file[32], text[16];
+  snprintf(name, sizeof name, "coop_autosave%ld", (long) (InterlockedIncrement(&slot) - 1) % AUTOSAVE_SLOTS + 1);
+  unsigned h = save_hash(name);
+  snprintf(file, sizeof file, "coopsrv_%08x", h);
+  logf_("saves: mission autosave '%s' (server copy '%s')", name, file);
+  int thread_flags = thread_before_save();
+  int ok = checkpoint_save_as(file);
   thread_after_save(thread_flags);
-  if (g_replicate) replicate_command(command);
+  snprintf(text, sizeof text, "cs:S%08x", h);
+  if (ok) send_text_to_clients(text);
   InterlockedExchange(&g_in_autosave, 0);
   return 1;
 }
@@ -478,9 +936,40 @@ typedef void (*ShotFn)(void *rcx);
 static ShotFn g_shot_orig;
 static void *g_view_orig;
 static volatile LONG g_shot_skipped;
+/* The host's own saves get their screenshot as in single player: the writer runs on the main thread (posted to the
+ * game window) while the simulation thread waits inside CreateSave.  If the main thread does not take the job
+ * within 3 s it is cancelled and the save has no screenshot. */
+static volatile LONG g_shot_state;      /* 0 idle, 1 posted, 2 running on the main thread, 3 done */
+static void *volatile g_shot_arg;
+static volatile LONG g_shot_written;    /* the current checkpoint has its screenshot */
+static volatile LONG g_shot_wanted;     /* set by the host for its own named saves */
+static int post_shot_job(void);
+static void run_shot_job(void)          /* main thread */
+{
+  if (InterlockedCompareExchange(&g_shot_state, 2, 1) != 1) return;
+  ULONGLONG t0 = GetTickCount64();
+  g_shot_orig(g_shot_arg);
+  logf_("checkpoint: save screenshot written on the main thread in %llu ms", (unsigned long long) (GetTickCount64() - t0));
+  InterlockedExchange(&g_shot_state, 3);
+}
 static void save_screenshot_filter(void *rcx)
 {
   if (g_full_scripts > 0) {
+    if (g_shot_wanted && !g_is_server) {
+      g_shot_arg = rcx;
+      InterlockedExchange(&g_shot_state, 1);
+      if (post_shot_job()) {
+        ULONGLONG t0 = GetTickCount64();
+        while (g_shot_state == 1 && GetTickCount64() - t0 < 3000) Sleep(1);
+        if (InterlockedCompareExchange(&g_shot_state, 0, 1) == 1) logf_("checkpoint: main thread busy: save without screenshot");
+        else {
+          while (g_shot_state == 2) Sleep(1);
+          g_shot_written = 1;
+        }
+      }
+      InterlockedExchange(&g_shot_state, 0);
+      return;
+    }
     if (InterlockedIncrement(&g_shot_skipped) <= 3) logf_("checkpoint: save screenshot skipped (simulation thread)");
     return;
   }
@@ -489,7 +978,7 @@ static void save_screenshot_filter(void *rcx)
 static int screenshot_view_filter(void *self, void *event)
 {
   (void) self;
-  if (g_full_scripts <= 0) return 0;
+  if (g_full_scripts <= 0 || g_shot_written) return 0;
   DWORD id = 0;
   safe_read((BYTE *) event + 8, &id, sizeof id);
   return id == g_save_begin_event || id == g_save_begin_event + 1;
@@ -517,9 +1006,8 @@ static void install_save_render_skip(void)
     logf_("checkpoint: save screenshot filtered at +0x%llx (skipped during coop checkpoints)", (unsigned long long) (call - g_base));
 }
 
-static int install_checkpoint(const char *name)
+static int install_checkpoint(void)
 {
-  g_checkpoint_name = name;
   if (g_quant_control == NULL && !find_speed_globals()) return 0;
   BYTE *call_site = NULL;
   int n = scan(SIG_GC_SAVE_CALL, COUNT(SIG_GC_SAVE_CALL), &call_site);
@@ -527,6 +1015,9 @@ static int install_checkpoint(const char *name)
   g_save_manager_guard = (volatile LONG *) (call_site + 6 + *(INT32 *) (call_site + 2));
   g_save_manager = call_site + 29 + *(INT32 *) (call_site + 25);
   g_create_save = (CreateSaveFn) (call_site + 34 + *(INT32 *) (call_site + 30));
+  g_scan_saves = (ScanSavesFn) find_function_using_string("Save::ScanSaves");
+  if (g_scan_saves) logf_("saves: ScanSaves +0x%llx", (unsigned long long) ((BYTE *) g_scan_saves - g_base));
+  else logf_("ERROR: saves: ScanSaves not found: saves of an earlier run cannot be loaded");
   {
     /* jg target = the game's init block: call _Init_thread_header; cmp; jne; lea rax,[vtable]; ...;
      * call atexit; lea rcx,[guard]; call _Init_thread_footer */
@@ -567,9 +1058,9 @@ static int install_checkpoint(const char *name)
   BYTE jmp[5] = { 0xE9, 0, 0, 0, 0 };
   *(INT32 *) (jmp + 1) = rel32(fn + 5, page);
   if (!write_code(fn, jmp, 5)) { logf_("ERROR: checkpoint: cannot patch the autosave command"); return 0; }
-  logf_("checkpoint ready: autosave command +0x%llx, CreateSave +0x%llx, manager +0x%llx, save name '%s'",
+  logf_("checkpoint ready: autosave command +0x%llx, CreateSave +0x%llx, manager +0x%llx",
         (unsigned long long) (fn - g_base), (unsigned long long) ((BYTE *) g_create_save - g_base),
-        (unsigned long long) (g_save_manager - g_base), name);
+        (unsigned long long) (g_save_manager - g_base));
   return 1;
 }
 
@@ -615,6 +1106,7 @@ static int on_owner_set(void *actor, void *pbyte)
   return 0;
 }
 
+static void missions_record(const char *mission, int base, int count);
 /* called inside the id allocation (r15d = highest actor owner, r12 = eGame): returns the start to use */
 static int on_player_alloc(int start, BYTE *game)
 {
@@ -623,17 +1115,76 @@ static int on_player_alloc(int start, BYTE *game)
   safe_read(game + 0x168, &last, sizeof last);
   int n = (first && last >= first) ? (int) ((last - first) / 8) : 0;
   if (g_last_load_reload) {
+    /* The humans' units in the save are owned by the ids they had (normal start: after g_remap_base), so the
+     * highest owner is now a human: start the humans where they started, and every player owns their units again
+     * (no reassignment needed, the same as loading a single-player save). */
+    int want = (g_remap_base >= 0 && g_remap_base < start) ? g_remap_base : start;
     if (InterlockedIncrement(&g_alloc_logged) <= 2)
-      logf_("RELOAD: player ids start after %d (normal start: after %d), %d players, %ld actor owners remapped",
-            start, g_remap_base, n, (long) g_remapped);
+      logf_("RELOAD: player ids start after %d (highest unit owner %d, normal start after %d), %d players, %ld actor owners remapped",
+            want, start, g_remap_base, n, (long) g_remapped);
+    return want;
   } else {
     g_players_base = start;
     g_players_count = n;
     strcpy(g_players_mission, g_mission_path);
+    missions_record(g_mission_path, start, n);
     if (InterlockedIncrement(&g_alloc_logged) <= 2)
       logf_("players: ids start after %d, %d players (normal start of '%s')", start, n, g_mission_path);
   }
   return start;
+}
+
+/* the players' ids of every mission started normally on this PC: "<save folder>\coop_missions.txt", lines
+ * "<start> <count> <mission>" (for saves without metadata) */
+static int missions_path(wchar_t *out, size_t cap)
+{
+  return meta_path("coop_missions", out, cap) && (wcscpy(out + wcslen(out) - wcslen(L".coopmeta"), L".txt"), 1);
+}
+static void missions_record(const char *mission, int base, int count)
+{
+  wchar_t path[MAX_PATH * 2], tmp[MAX_PATH * 2 + 8];
+  if (mission[0] == 0 || base < 0 || count <= 0 || !missions_path(path, MAX_PATH * 2)) return;
+  swprintf(tmp, MAX_PATH * 2 + 8, L"%ls.tmp", path);
+  FILE *in = _wfopen(path, L"r"), *out = _wfopen(tmp, L"w");
+  if (out == NULL) { if (in) fclose(in); return; }
+  char line[600];
+  int b, c, n;
+  while (in && fgets(line, sizeof line, in)) {
+    if (sscanf(line, "%d %d %n", &b, &c, &n) != 2) continue;
+    char *m = line + n;
+    m[strcspn(m, "\r\n")] = 0;
+    if (_stricmp(m, mission) != 0) fprintf(out, "%d %d %s\n", b, c, m);
+  }
+  if (in) fclose(in);
+  fprintf(out, "%d %d %s\n", base, count, mission);
+  int ok = fflush(out) == 0;
+  fclose(out);
+  if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(tmp);
+}
+static int missions_lookup(const char *mission, int *base, int *count)
+{
+  wchar_t path[MAX_PATH * 2];
+  if (!missions_path(path, MAX_PATH * 2)) return 0;
+  FILE *f = _wfopen(path, L"r");
+  if (f == NULL) return 0;
+  char line[600];
+  int b, c, n, found = 0;
+  while (!found && fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%d %d %n", &b, &c, &n) != 2) continue;
+    char *m = line + n;
+    m[strcspn(m, "\r\n")] = 0;
+    if (_stricmp(m, mission) == 0 && b >= 0 && b < 0x12 && c > 0) { *base = b; *count = c; found = 1; }
+  }
+  fclose(f);
+  return found;
+}
+
+/* metadata of a save just written by this peer: the current mission and its players' ids */
+static const char *lobby_map_of(const char *mission);
+static void save_meta_now(const char *file)
+{
+  int same = g_players_base >= 0 && _stricmp(g_players_mission, g_mission_path) == 0;
+  write_meta(file, g_mission_path, same ? g_players_base : -1, same ? g_players_count : 0, lobby_map_of(g_mission_path));
 }
 
 /* actor owner setter (eActor vtable slot 58): mov [rsp+10h],rbx; push rdi; sub rsp,40h; movzx eax,byte [rdx];
@@ -678,20 +1229,36 @@ static void install_player_ids(void)
     logf_("player ids: allocation hooked at +0x%llx", (unsigned long long) (al - g_base));
 }
 
+/* arm the reload of g_ckpt_archive for the mission of the save (its metadata; without one, the current mission) */
+static char g_armed_mission[512];
 static void arm_reload(void)
 {
   if (g_ckpt_archive[0] == 0) { logf_("reload: no checkpoint in this session, nothing armed"); return; }
-  if (g_mission_path[0] == 0) { logf_("reload: mission path unknown, nothing armed"); return; }
+  char file[160], mission[512];
+  int base = -1, count = 0;
+  archive_file(g_ckpt_archive, file, sizeof file);
+  if (!read_meta(file, mission, sizeof mission, &base, &count)) {
+    if (g_fallback_mission[0]) {
+      strcpy(mission, g_fallback_mission);
+      logf_("reload: '%s' has no metadata: mission '%s' (from the host)", file, mission);
+    } else if (g_mission_path[0] == 0) { logf_("reload: mission of '%s' unknown, nothing armed", file); return; }
+    else {
+      logf_("reload: '%s' has no metadata: assumed a save of the current mission", file);
+      strcpy(mission, g_mission_path);
+    }
+  }
+  if (base < 0 && g_players_base >= 0 && _stricmp(g_players_mission, mission) == 0) { base = g_players_base; count = g_players_count; }
+  if (base < 0 && missions_lookup(mission, &base, &count)) logf_("reload: player ids of '%s' from the missions seen on this PC", mission);
   wchar_t mp[MAX_PATH];
   marker_path(mp, MAX_PATH);
   FILE *f = _wfopen(mp, L"w");
   if (f == NULL) { logf_("ERROR: reload: cannot write the marker"); return; }
-  fprintf(f, "%s\n%s\n", g_mission_path, g_ckpt_archive);
-  if (g_players_base >= 0 && _stricmp(g_players_mission, g_mission_path) == 0)
-    fprintf(f, "players %d %d\n", g_players_base, g_players_count);
+  fprintf(f, "%s\n%s\n", mission, g_ckpt_archive);
+  if (base >= 0) fprintf(f, "players %d %d\n", base, count);
   fclose(f);
-  logf_("reload ARMED: next start of '%s' loads '%s' (player ids after %d, %d players)", g_mission_path, g_ckpt_archive,
-        g_players_base, g_players_count);
+  strcpy(g_armed_mission, mission);
+  logf_("reload ARMED: next start of '%s' loads '%s' (player ids after %d, %d players)%s", mission, g_ckpt_archive,
+        base, count, _stricmp(mission, g_mission_path) != 0 ? " - another mission" : "");
 }
 
 static int read_marker(char *mission, char *archive, size_t cap)
@@ -732,22 +1299,72 @@ static void delete_marker(void)
   DeleteFileW(mp);
 }
 
-/* eCmd_achievement::execute: {"achievement" {name coop_ckpt_reload} {nation ...}} is the reload request.
- * The name is a std::string at +0x18.  The server lets the original run (it sends the command to the
- * clients and, in a network game, unlocks nothing); the clients skip it. */
+/* eCmd_achievement::execute: {"achievement" {nation "cs:S<id>" / "cs:L<id>"}} (std::string at +0x18) is a save /
+ * load request of the server; the clients run it instead of the achievement (a network game unlocks nothing). */
 static int g_is_server;
 static void *g_achievement_orig;
-static void auto_restart_request(void);
+static char g_pending_save[128], g_pending_load[128];   /* host: names chosen in its menu */
+static BoolFn g_patch_is_network;   /* client: is_network_session (set by install_mission_patch) */
+static int client_is_host(void);
+static void refresh_save_list(void);
+
+/* client: "cs:S<id>" = save now, "cs:L<id>" = reload from save <id>.  The host names its file as chosen in the
+ * menu, the other players "c_<id>" (id = hash of the name, so saving again under the same name overwrites). */
+static void client_save_request(const char *text)
+{
+  unsigned h = (unsigned) strtoul(text + 4, NULL, 16);
+  char file[160];
+  if (text[3] == 'S') {
+    int named = 0;
+    if (client_is_host()) {
+      if (g_pending_save[0] && save_hash(g_pending_save) == h) { strcpy(file, g_pending_save); named = 1; }
+      for (int k = 1; !named && k <= 5; k++) {
+        snprintf(file, sizeof file, "coop_autosave%d", k);
+        named = save_hash(file) == h;
+      }
+    }
+    if (!named) snprintf(file, sizeof file, "coopcli_%08x", h);
+    logf_("saves: save request %08x -> '%s'", h, file);
+    g_shot_wanted = named;
+    int saved = checkpoint_save_as(file);
+    g_shot_wanted = 0;
+    if (saved && named) {
+      registry_add(file);
+      refresh_save_list();
+    }
+  } else if (text[3] == 'L') {
+    if (g_pending_load[0] && save_hash(g_pending_load) == h) strcpy(file, g_pending_load);
+    else snprintf(file, sizeof file, "coopcli_%08x", h);
+    if (g_save_prefix[0] == 0) { logf_("ERROR: saves: load request %08x: save folder unknown", h); return; }
+    char archive[512];
+    snprintf(archive, sizeof archive, "%s%s/", g_save_prefix, file);
+    logf_("saves: load request %08x -> '%s'", h, archive);
+    scan_saves();
+    if (!save_file_exists(archive)) { logf_("ERROR: saves: this PC has no copy of save %08x", h); return; }
+    strcpy(g_ckpt_archive, archive);
+    if (client_is_host() && g_switch_map[0]) {
+      char m[300];
+      strcpy(m, g_switch_map);
+      char *colon = strrchr(m, ':');
+      if (colon && strchr(m, '/') && colon > strrchr(m, '/')) *colon = 0;
+      strcpy(g_fallback_mission, m);
+    }
+    arm_reload();
+    g_fallback_mission[0] = 0;
+    if (client_is_host()) auto_restart_request();
+  }
+}
+
 static int on_achievement(void *command, void *unused)
 {
   (void) unused;
   char name[64];
   msvc_cstr((const MsvcString *) ((BYTE *) command + 0x18), name, sizeof name);
-  if (strcmp(name, "coop_ckpt_reload") != 0) return 0;
-  logf_("reload request received (%s)", g_is_server ? "server: forwarded to the clients" : "client");
-  arm_reload();
-  if (!g_is_server && g_ckpt_archive[0] != 0) auto_restart_request();
-  return g_is_server ? 0 : 1;
+  if (!g_is_server && strncmp(name, "cs:", 3) == 0 && (name[3] == 'S' || name[3] == 'L')) {
+    client_save_request(name);
+    return 1;
+  }
+  return 0;
 }
 
 /* Scene loader (client 0xa683a0 / server 0x87bc90): load(scene, paths).  paths == NULL = normal mission
@@ -850,6 +1467,11 @@ static int on_scene_load(void *scene, void *paths)
   char want[512], archive[512];
   int armed = read_marker(want, archive, sizeof want);
   if (armed && _stricmp(want, mission) != 0) { logf_("reload armed for '%s': not this mission", want); armed = 0; }
+  if (armed && !save_file_exists(archive)) {
+    logf_("reload armed with '%s', which no longer exists: normal start", archive);
+    delete_marker();
+    armed = 0;
+  }
   if (!armed) {
     /* normal mission start: run it here only to log the quant clock it leaves (reference for reloads) */
     g_last_load_reload = 0; g_alloc_logged = 0;
@@ -896,6 +1518,7 @@ static int on_scene_load(void *scene, void *paths)
   InterlockedIncrement(&g_full_scripts);
   g_last_load_reload = 1; g_alloc_logged = 0; g_remapped = 0;
   if (g_remap_base < 0) logf_("RELOAD: player ids of the normal start unknown: owners not remapped");
+  else { g_players_base = g_remap_base; g_players_count = g_remap_count; strcpy(g_players_mission, mission); }
   InterlockedIncrement(&g_remap_active);
   g_busy_tid = GetCurrentThreadId(); g_busy_what = "checkpoint load"; g_busy_since = GetTickCount64();
   g_loader_orig(scene, block);
@@ -908,9 +1531,9 @@ static int on_scene_load(void *scene, void *paths)
   if (g_is_server) threads_after_load();
   if (g_quant_control) {
     safe_read(g_quant_control + 0x48, &clock_after, sizeof clock_after);
+    /* a client saved exactly one quant (20 ms) after the server: every peer goes back to the server's own time */
     INT32 base = clock_after - (g_is_server ? 0 : 20);
     if (base < 0) base = 0;
-    base -= base % 1000;
     *(volatile INT32 *) (g_quant_control + 0x48) = base;
     g_master_start = base;
     logf_("RELOAD: checkpoint loaded; quant clock %d before, %d after load, set to %d", (int) clock_before,
@@ -928,22 +1551,31 @@ static const int SIG_ACHIEVEMENT_EXEC[] = {
   0x48,0x8B,0xC4,0x48,0x89,0x70,0x20,0x55,0x48,0x8D,0x68,0xD8,0x48,0x81,0xEC,0x20,0x01,0x00,0x00,
   0x83,0x79,0x10,0xFF,0x48,0x8B,0xF1,0x0F,0x84 };
 
-/* Entity unregistration (Scene::eEntityRegistrator, client 0xa60150): the entity is erased from the
- * id -> entity map keyed by entity+0xc0 without checking that the lookup found it.  After a checkpoint reload
- * some entities are not in the map, the game erases end() (the map's head node) and frees it: heap corruption
- * (c0000374) when the match is left.  Two such sites; the erase call is redirected to a stub that skips
- * erase + delete when the node is the head, and logs the entity. */
-static volatile LONG g_unreg_missing = 0;
+/* The id -> entity map (std::map at a global, key entity+0xc0).  Two places erase an entity's key without checking
+ * that the key is the entity's: unregistration (Scene::eEntityRegistrator, "register:entity", client 1.069 0xa7ecc0)
+ * and the re-key that gives an entity a new id (0xa7ef80: erase the old key, then map[new id] = entity).
+ * Root cause of the missing ids after a load, client only: while map.scn loads, the entity deserializer (0xaaa80)
+ * re-keys every entity to its saved id.  On the client some entities first get a provisional id that is the saved
+ * id of another entity: gh2_pc04 is re-keyed to 215, overwriting medst_pc01's key 215; then medst_pc01 is re-keyed
+ * to its own saved id and erases key 215, which is now gh2_pc04's.  gh2_pc04 is then missing from the map, and its
+ * unregistration erases end() (the map's head node): heap corruption (c0000374) when the match is left.
+ * The erase calls go to a stub that erases only a key that belongs to the entity (node != head and node value ==
+ * the entity, rdi at both sites); otherwise erase + delete are skipped. */
+static volatile LONG g_unreg_missing = 0, g_unreg_foreign = 0;
+static BYTE *entity_map_find(DWORD id);
+static const char *entity_label(BYTE *e, char *buf, size_t cap);
 static void on_unregister_missing(UINT32 id, BYTE *entity)
 {
-  LONG n = InterlockedIncrement(&g_unreg_missing);
-  if (n <= 20 || (n & (n - 1)) == 0) {
-    UINT32 key = 0, f30 = 0, f38 = 0;
-    safe_read(entity + 0xc0, &key, sizeof key);
-    safe_read(entity + 0x30, &f30, sizeof f30);
-    safe_read(entity + 0x38, &f38, sizeof f38);
-    logf_("entity map: unregister of id %u not in map (entity %p, +0xc0 %u, flags %08x/%08x), skipped [#%ld]",
-          id, entity, key, f30, f38, (long) n);
+  BYTE *owner = entity_map_find(id);
+  volatile LONG *cnt = owner ? &g_unreg_foreign : &g_unreg_missing;
+  LONG n = InterlockedIncrement(cnt);
+  if (n <= 5 || (n & (n - 1)) == 0) {
+    char a[200], b[200];
+    if (owner)
+      logf_("entity map: key %u belongs to %s, not to %s: kept [#%ld]", id, entity_label(owner, b, sizeof b),
+            entity_label(entity, a, sizeof a), (long) n);
+    else
+      logf_("entity map: %s (id %u) is not in the map: nothing erased [#%ld]", entity_label(entity, a, sizeof a), id, (long) n);
   }
 }
 /* cmp byte [rdx+19h],0; jne; cmp ebx,[rdx+20h]; jae; mov rdx,rcx; lea rcx,[map]; call erase;
@@ -951,6 +1583,39 @@ static void on_unregister_missing(UINT32 id, BYTE *entity)
 static const int SIG_UNREGISTER_ERASE[] = {
   0x80,0x7A,0x19,0x00,0x75,0x05,0x3B,0x5A,0x20,0x73,0x03,0x48,0x8B,0xD1,0x48,0x8D,0x0D,W,W,W,W,
   0xE8,W,W,W,W,0xBA,0x30,0x00,0x00,0x00,0x48,0x8B,0xC8,0xE8 };
+static BYTE **g_entity_map;            /* std::map<id, entity *>: head node pointer */
+static BYTE *entity_map_find(DWORD id)  /* value or NULL */
+{
+  if (g_entity_map == NULL) return NULL;
+  BYTE *head = *g_entity_map, *node = NULL, *best = head;
+  if (head == NULL || !safe_read(head + 8, &node, sizeof node)) return NULL;
+  for (int guard = 0; guard < 64 && node; guard++) {
+    BYTE isnil = 1;
+    DWORD key = 0;
+    if (!safe_read(node + 0x19, &isnil, 1) || isnil) break;
+    safe_read(node + 0x20, &key, 4);
+    if (key < id) safe_read(node + 0x10, &node, sizeof node);
+    else { best = node; safe_read(node, &node, sizeof node); }
+  }
+  DWORD k = 0;
+  BYTE *val = NULL;
+  if (best == head || !safe_read(best + 0x20, &k, 4) || k != id) return NULL;
+  safe_read(best + 0x28, &val, sizeof val);
+  return val;
+}
+static const char *entity_label(BYTE *e, char *buf, size_t cap)
+{
+  char cls[80], str[96];
+  str[0] = 0;
+  for (int off = 8; off < 0x200 && !str[0]; off += 8) {
+    MsvcString t;
+    if (!safe_read(e + off, &t, sizeof t) || t.size < 3 || t.size > 90 || t.cap < t.size || t.cap > 0x1000) continue;
+    msvc_cstr((const MsvcString *) (e + off), str, sizeof str);
+    if (strlen(str) != t.size) str[0] = 0;
+  }
+  snprintf(buf, cap, "%s '%s'", rtti_name_of(e, cls, sizeof cls), str);
+  return buf;
+}
 static void install_entity_map_fix(void)
 {
   int fixed = 0;
@@ -961,11 +1626,13 @@ static void install_entity_map_fix(void)
     int n = scan_in(from, left, SIG_UNREGISTER_ERASE, COUNT(SIG_UNREGISTER_ERASE), &at);
     if (n == 0) break;
     BYTE *call = at + 0x15;
+    if (g_entity_map == NULL) g_entity_map = (BYTE **) (at + 0x15 + *(INT32 *) (at + 0x11));
     BYTE *erase = call + 5 + *(INT32 *) (call + 1);
     BYTE *stub = alloc_near_module(0x100);
     if (stub == NULL) { logf_("ERROR: entity map fix: no memory near the module"); break; }
     BYTE *p = stub;
-    static const BYTE head[] = { 0x48, 0x3B, 0x11, 0x74, 0x0E };            /* cmp rdx,[rcx]; je skip */
+    static const BYTE head[] = { 0x48, 0x3B, 0x11, 0x74, 0x14,             /* cmp rdx,[rcx]; je skip (not in the map) */
+                                 0x48, 0x3B, 0x7A, 0x28, 0x75, 0x0E };     /* cmp rdi,[rdx+28h]; jne skip (another's) */
     memcpy(p, head, sizeof head); p += sizeof head;
     p[0] = 0xFF; p[1] = 0x25; *(INT32 *) (p + 2) = 0; *(void **) (p + 6) = erase; p += 14;   /* jmp erase */
     static const BYTE skip[] = { 0x48, 0x83, 0x04, 0x24, 0x0D,             /* add [rsp],0Dh: past delete */
@@ -1026,6 +1693,13 @@ static int client_marker_present(void)
   char m[512], a[512];
   return read_marker(m, a, sizeof m);
 }
+static int client_is_host(void)
+{
+  return g_game_client != NULL && vcall_bool(g_game_client(), 0xb8);
+}
+static volatile LONG g_auto_plain;      /* restart without a checkpoint (menu Restart) */
+static int switch_lobby_map(void *svc);
+static ULONGLONG g_switch_t;            /* when the lobby map was switched */
 static void auto_step(HWND hwnd)
 {
   ULONGLONG now = GetTickCount64();
@@ -1034,7 +1708,7 @@ static void auto_step(HWND hwnd)
     if (now - g_auto_t0 < 2000) return;              /* let every peer execute the reload command */
     void *gc = g_game_client();
     int host = vcall_bool(gc, 0xb8);
-    int srv = server_marker_present();
+    int srv = g_auto_plain || server_marker_present();
     if (!host || !srv) {
       logf_("auto restart: not the host (host %d, local server armed %d): waiting for the host", host, srv);
       g_auto_state = 0; KillTimer(hwnd, AUTO_TIMER); return;
@@ -1053,7 +1727,7 @@ static void auto_step(HWND hwnd)
       logf_("auto restart: the lobby did not become ready in 90 s: start the mission by hand");
       g_auto_state = 0; KillTimer(hwnd, AUTO_TIMER); return;
     }
-    if (!client_marker_present()) {                  /* the mission already started (by hand?) */
+    if (!g_auto_plain && !client_marker_present()) { /* the mission already started (by hand?) */
       logf_("auto restart: reload no longer armed: done");
       g_auto_state = 0; KillTimer(hwnd, AUTO_TIMER); return;
     }
@@ -1062,8 +1736,17 @@ static void auto_step(HWND hwnd)
     if (svc == NULL || !vcall_bool(svc, 0xb8)) return;
     void *session = g_session_of(svc);
     if (session == NULL || !g_can_start(session)) return;
+    if (!g_auto_plain && g_switch_map[0]) {
+      int r = switch_lobby_map(svc);
+      if (r < 0) { g_auto_state = 0; g_switch_map[0] = 0; KillTimer(hwnd, AUTO_TIMER); return; }
+      if (r > 0) { g_switch_t = now; return; }          /* switched: let the lobby settle first */
+      g_switch_map[0] = 0;
+    }
+    if (g_switch_t && now - g_switch_t < 3000) return;
+    g_switch_t = 0;
     logf_("auto restart: lobby ready after %llu ms: starting the mission", (unsigned long long) (now - g_auto_t0));
     g_auto_state = 0;
+    g_auto_plain = 0;
     KillTimer(hwnd, AUTO_TIMER);
     void **vt = *(void ***) svc;
     ((void (*)(void *)) vt[0x158 / 8])(svc);
@@ -1071,6 +1754,14 @@ static void auto_step(HWND hwnd)
 }
 static LRESULT CALLBACK auto_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+  if (msg == AUTO_MSG + 2) {               /* the screenshot of a save in progress (main thread) */
+    run_shot_job();
+    return 0;
+  }
+  if (msg == AUTO_MSG + 1) {               /* a save was written: refresh the save list (main thread) */
+    scan_saves();
+    return 0;
+  }
   if (msg == AUTO_MSG) {
     SetTimer(hwnd, AUTO_TIMER, 250, NULL);
     return 0;
@@ -1089,21 +1780,505 @@ static BOOL CALLBACK find_main_window(HWND h, LPARAM lp)
   }
   return TRUE;
 }
+static int ensure_window_hook(void)
+{
+  if (g_auto_hwnd != NULL) return 1;
+  HWND h = NULL;
+  EnumWindows(find_main_window, (LPARAM) &h);
+  if (h == NULL) { logf_("auto restart: game window not found"); return 0; }
+  g_auto_prev_proc = (WNDPROC) SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR) auto_wndproc);
+  if (g_auto_prev_proc == NULL) { logf_("auto restart: cannot subclass the game window"); return 0; }
+  g_auto_hwnd = h;
+  return 1;
+}
+static int post_shot_job(void)
+{
+  return ensure_window_hook() && PostMessageW(g_auto_hwnd, AUTO_MSG + 2, 0, 0);
+}
+static void refresh_save_list(void)
+{
+  if (ensure_window_hook()) PostMessageW(g_auto_hwnd, AUTO_MSG + 1, 0, 0);
+}
 static void auto_restart_request(void)
 {
   if (g_leave == NULL) return;
-  if (g_auto_hwnd == NULL) {
-    HWND h = NULL;
-    EnumWindows(find_main_window, (LPARAM) &h);
-    if (h == NULL) { logf_("auto restart: game window not found"); return; }
-    g_auto_prev_proc = (WNDPROC) SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR) auto_wndproc);
-    if (g_auto_prev_proc == NULL) { logf_("auto restart: cannot subclass the game window"); return; }
-    g_auto_hwnd = h;
-  }
+  if (!ensure_window_hook()) return;
   g_auto_t0 = GetTickCount64();
   g_auto_state = 1;
   PostMessageW(g_auto_hwnd, AUTO_MSG, 0, 0);
-  logf_("auto restart: scheduled");
+  logf_("auto restart: scheduled%s", g_auto_plain ? " (restart without a checkpoint)" : "");
+}
+
+/* ---- host menu: Save / Load / Restart in a coop match ----
+ * eGUI_PageGameMenu builds Save (id 7), Load (8) and Restart (9) only when is_network_session is false; the call
+ * in front of "button/save" is redirected so the host gets them.  Their handlers open the game's own dialogs:
+ *  - Save dialog -> the game control's manual save (client 1.069 0xb11870, rdx = name): the host sends the name
+ *    to its local server instead, which saves inside its quant and makes every client save (cs:S<id>).
+ *  - Load dialog (eGUI_LoadGameDialog, slot 34, event 10 = Load): the host sends the selected save to the server,
+ *    which arms the reload on every peer (cs:L<id>); the host then leaves and restarts the mission.
+ *  - Restart (eGUI_PageGameMenu handler, event 9): leave and start the same mission again. */
+static BoolFn g_menu_net_orig, g_menu_save_off_orig;
+/* a coop match of this host: a network session with our local dedicated server connected and running.
+ * A Conquest battle is a network session without a dedicated server: the game's own behaviour is kept there. */
+static int coop_server_alive(void)
+{
+  DWORD pid = g_ipc ? (DWORD) g_ipc->server_pid : 0;
+  if (pid == 0) return 0;
+  HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (h == NULL) return 0;
+  int alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+  CloseHandle(h);
+  return alive;
+}
+/* coop campaign and skirmish missions are "single/..."; Conquest battles ("multi/dcg_...") keep the game's own
+ * behaviour (single-player Conquest has no save or load in a battle either: it saves between battles) */
+static int coop_mission(void)
+{
+  return strncmp(g_mission_path, "single/", 7) == 0;
+}
+static int coop_host(void)
+{
+  return g_ipc != NULL && client_is_host() && coop_mission() && coop_server_alive();
+}
+static char menu_is_network(void)
+{
+  char r = g_menu_net_orig();
+  if (r && coop_host()) return 0;
+  return r;
+}
+/* the Save button is then disabled when GameProgress is 2 (lost) or by a second test that is true in a
+ * network game: that test (only at this call site) is false for the host */
+static char menu_save_disabled(void)
+{
+  char r = g_menu_save_off_orig();
+  if (r && g_patch_is_network && g_patch_is_network() && coop_host()) return 0;
+  return r;
+}
+
+static int host_request(LONG op, const char *name)
+{
+  if (g_ipc == NULL) return 0;
+  strncpy(g_ipc->name, name, sizeof g_ipc->name - 1);
+  g_ipc->name[sizeof g_ipc->name - 1] = 0;
+  strncpy(g_ipc->prefix, g_save_prefix, sizeof g_ipc->prefix - 1);
+  g_ipc->prefix[sizeof g_ipc->prefix - 1] = 0;
+  strncpy(g_ipc->mission, op == IPC_LOAD ? g_switch_map : "", sizeof g_ipc->mission - 1);
+  g_ipc->mission[sizeof g_ipc->mission - 1] = 0;
+  g_ipc->op = op;
+  MemoryBarrier();
+  LONG s = InterlockedIncrement(&g_ipc->seq);
+  logf_("saves: request %ld to the local server: %s '%s'", (long) s, op == IPC_SAVE ? "save" : "load", name);
+  return 1;
+}
+
+static int on_manual_save(void *gc, void *name)
+{
+  (void) gc;
+  if (g_patch_is_network == NULL || !g_patch_is_network() || !coop_server_alive() || !coop_mission()) return 0;
+  char n[128];
+  msvc_cstr((const MsvcString *) name, n, sizeof n);
+  if (!client_is_host() || g_ipc == NULL || n[0] == 0) { logf_("saves: menu save '%s' ignored (not the host)", n); return 1; }
+  strcpy(g_pending_save, n);
+  host_request(IPC_SAVE, n);
+  return 1;
+}
+
+/* the profile save folder from a save info: the std::string in it that holds ".../save/..." */
+static void learn_prefix_from_info(BYTE *info)
+{
+  for (int off = 8; off < 0x1000; off += 8) {
+    MsvcString s;
+    if (!safe_read(info + off, &s, sizeof s) || s.size < 8 || s.size > 400 || s.cap < s.size || s.cap > 0x10000) continue;
+    char buf[401];
+    msvc_cstr((const MsvcString *) (info + off), buf, sizeof buf);
+    if (strstr(buf, "profiles/") && strstr(buf, "/save/")) { learn_save_prefix(buf); return; }
+  }
+}
+
+static int host_menu_active(void)
+{
+  return g_patch_is_network && g_patch_is_network() && coop_host();
+}
+
+/* the mission of a save info (eSceneSaveInfo): +0x78 -> its game settings, +0x90 the mission path std::string
+ * ("single/05-eng/1944_06_05_pegasus"; +0xe0 holds "/map/<mission>/"), read from the save's status {manager {origin}} */
+static int mission_from_info(BYTE *info, char *out, size_t cap)
+{
+  BYTE *g = NULL;
+  MsvcString m;
+  if (!safe_read(info + 0x78, &g, sizeof g) || g == NULL || !safe_read(g + 0x90, &m, sizeof m)) return 0;
+  if (m.size < 3 || m.size >= cap || m.size > 290 || m.cap < m.size || m.cap > 0x10000) return 0;
+  char buf[300];
+  msvc_cstr((const MsvcString *) (g + 0x90), buf, sizeof buf);
+  if (strlen(buf) != m.size || strchr(buf, '/') == NULL || strpbrk(buf, " :\\") != NULL) return 0;
+  strcpy(out, buf);
+  return 1;
+}
+
+/* the host chose a save (eSceneSaveInfo; vfunc 4 = its name) in the load dialog */
+static void host_load_info(BYTE *info)
+{
+  if (info == NULL) { logf_("saves: load: no save selected"); return; }
+  typedef MsvcString *(*NameFn)(void *info, MsvcString *out);
+  MsvcString *out = (MsvcString *) calloc(1, 0x40);   /* filled by the game; leaked on purpose */
+  char n[128];
+  msvc_cstr(((NameFn) (*(void ***) info)[4])(info, out), n, sizeof n);
+  learn_prefix_from_info(info);
+  if (n[0] == 0) { logf_("saves: load: save name unknown"); return; }
+  /* the mission of the save: its origin ("<mission>:<n>", the lobby map), else its metadata */
+  /* the lobby map of the save: from its metadata (written by this host), else its mission + ":0" */
+  g_switch_map[0] = 0;
+  char mission[512], map[300];
+  int b, c;
+  if (!read_meta_map(n, map, sizeof map) || !read_meta(n, mission, sizeof mission, &b, &c) ||
+      strncmp(map, mission, strlen(mission)) != 0 || map[strlen(mission)] != ':') {
+    map[0] = 0;
+    if (!mission_from_info(info, mission, sizeof mission) && !read_meta(n, mission, sizeof mission, &b, &c)) mission[0] = 0;
+    if (mission[0] && strlen(mission) + 3 < sizeof map) snprintf(map, sizeof map, "%s:0", mission);
+  }
+  strcpy(g_switch_map, map);
+  logf_("saves: '%s' is a save of '%s'", n, g_switch_map[0] ? g_switch_map : "?");
+
+  strcpy(g_pending_load, n);
+  host_request(IPC_LOAD, n);
+}
+
+/* Save::ScanSaves fills the save manager's vector (+8 begin, +0x10 end) and sorts it: the sort call is
+ * redirected to keep only the host's coop saves in a network game and to hide them in single player
+ * (the server's and the other players' copies, "coopsrv_<id>" / "coopcli_<id>", are always hidden) */
+typedef void (*SortFn)(void **begin, void **end, LONG_PTR count, ULONG_PTR pred);
+static SortFn g_scan_sort_orig, g_scan_sort2_orig;
+static BYTE **g_scan2_owner;           /* slot written by the second site's stub: r14 = the list owner */
+static void filter_save_list(void **vec, void ***pend, LONG_PTR *pcount, void **begin);
+static void on_scan_sort(void **begin, void **end, LONG_PTR count, ULONG_PTR pred)
+{
+  void **vec = g_save_manager ? (void **) (g_save_manager + 8) : NULL;
+  filter_save_list(vec, &end, &count, begin);
+  g_scan_sort_orig(begin, end, count, pred);
+}
+static void on_scan_sort2(void **begin, void **end, LONG_PTR count, ULONG_PTR pred)
+{
+  BYTE *owner = g_scan2_owner ? *g_scan2_owner : NULL;
+  filter_save_list(owner ? (void **) (owner + 8) : NULL, &end, &count, begin);
+  g_scan_sort2_orig(begin, end, count, pred);
+}
+static void filter_save_list(void **vec, void ***pend, LONG_PTR *pcount, void **begin)
+{
+  void **end = *pend;
+  LONG_PTR count = *pcount;
+  if (vec && vec[0] == (void *) begin && vec[1] == (void *) end && begin < end) {
+    int net = g_patch_is_network && g_patch_is_network() && coop_server_alive() && coop_mission();
+    if (net) registry_prune();
+    learn_prefix_from_info((BYTE *) *begin);
+    void **w = begin;
+    int dropped = 0;
+    for (void **r = begin; r < end; r++) {
+      typedef MsvcString *(*NameFn)(void *info, MsvcString *out);
+      MsvcString *out = (MsvcString *) calloc(1, 0x40);
+      char n[160];
+      n[0] = 0;
+      if (out) msvc_cstr(((NameFn) (*(void ***) *r)[4])(*r, out), n, sizeof n);
+      free(out);
+      int coop = n[0] && registry_has(n);
+      int copy = strncmp(n, "coopsrv_", 8) == 0 || strncmp(n, "coopcli_", 8) == 0;   /* server / other players' copies */
+      if (!copy && coop == net) *w++ = *r;
+      else dropped++;
+    }
+    if (dropped) {
+      vec[1] = (void *) w;
+      end = w;
+      count = w - begin;
+    }
+  }
+  *pend = end;
+  *pcount = count;
+}
+/* mov rdx,[r14+10h]; mov rcx,[r14+8]; mov r8,rdx; movzx r9d,byte [rbp+..]; sub r8,rcx; sar r8,3; call <sort>;
+ * the campaign / Conquest scan has the same sort call followed by lea rcx,[rbp-8] */
+static const int SIG_SCAN_SORT2[] = {
+  0x49,0x8B,0x56,0x10,0x49,0x8B,0x4E,0x08,0x4C,0x8B,0xC2,0x44,0x0F,0xB6,0x8D,W,W,W,W,0x4C,0x2B,0xC1,0x49,0xC1,0xF8,
+  0x03,0xE8,W,W,W,W,0x48,0x8D,0x4D,0xF8 };
+static const int SIG_SCAN_SORT[] = {
+  0x49,0x8B,0x56,0x10,0x49,0x8B,0x4E,0x08,0x4C,0x8B,0xC2,0x44,0x0F,0xB6,0x8D,W,W,W,W,0x4C,0x2B,0xC1,0x49,0xC1,0xF8,
+  0x03,0xE8,W,W,W,W,0x48,0x8D,0x4D,0x90 };   /* (the campaign scan has the same sort call, then lea rcx,[rbp-8]) */
+
+typedef void (*EventFn)(void *self, void *event);
+typedef void *(*ListItemFn)(void *listbox, int index);
+static EventFn g_load_dlg_orig;
+static ListItemFn g_list_item;
+static void on_load_dialog_event(BYTE *self, BYTE *event)
+{
+  DWORD id = 0;
+  safe_read(event + 8, &id, sizeof id);
+  if (id == 10 && host_menu_active() && g_list_item) {
+    BYTE *list = NULL, *item = NULL, *info = NULL;
+    safe_read(self + 0x1c8, &list, sizeof list);
+    if (list) item = (BYTE *) g_list_item(list, -1);
+    if (item) safe_read(item + 0x150, &info, sizeof info);
+    host_load_info(info);
+    return;
+  }
+  g_load_dlg_orig(self, event);
+}
+
+/* Load after the "current progress will be lost" confirmation: the dialog's load(dialog, save info), which ends
+ * the network session and starts a single-player load */
+static void *g_dialog_load_orig;
+static int on_dialog_load(void *dialog, void *info)
+{
+  (void) dialog;
+  if (!host_menu_active()) return 0;
+  host_load_info((BYTE *) info);
+  return 1;
+}
+static const int SIG_DIALOG_LOAD[] = {
+  0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x40,0x48,0x8B,0xDA,0x48,0x8B,0xF1,
+  0xE8,W,W,W,W,0x48,0x8B,0xC8,0x48,0x8D,0x15,W,W,W,W,0xE8,W,W,W,W,0x48,0x85,0xDB,0x0F,0x84 };
+
+/* Restart: the game asks for confirmation; its "gui.gm.restart" lambda (button 4 = yes) restarts a single-player
+ * scene.  For the host of a coop match the yes leaves the match and starts the same mission again instead. */
+static void *g_restart_yes_orig;
+static int on_restart_confirm(void *lambda, void *button)
+{
+  (void) lambda;
+  int b = 0;
+  safe_read(button, &b, sizeof b);
+  if (b != 4 || g_patch_is_network == NULL || !g_patch_is_network() || !coop_host()) return 0;
+  logf_("saves: host restarts the mission");
+  g_auto_plain = 1;
+  auto_restart_request();
+  return 1;
+}
+static const int SIG_RESTART_CONFIRM[] = {
+  0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x60,0x8B,0x3A,0x48,0x8B,0xD9,0xE8,W,W,W,W,0x48,0x8B,0xC8,0x48,0x8D,0x15,
+  W,W,W,W,0xE8,W,W,W,W,0x48,0x8B,0x4B,0x08,0x48,0x85,0xC9,0x74,W,0x83,0xFF,0x04,0x75,W,0x48,0x8B,0x49,0x60,0xBA,0x0D,
+  0x00,0x00,0x00 };
+
+/* the vtable of an RTTI class at a given sub-object offset (find_vtable only finds offset 0) */
+static GOH_UNUSED void **find_vtable_at(const char *rtti, DWORD offset)
+{
+  size_t len = strlen(rtti);
+  BYTE *td_name = NULL;
+  for (SIZE_T i = 0; i + len < g_image_size; i++)
+    if (g_base[i] == '.' && memcmp(g_base + i, rtti, len + 1) == 0) { td_name = g_base + i; break; }
+  if (td_name == NULL) return NULL;
+  DWORD td_rva = (DWORD) (td_name - 16 - g_base);
+  for (SIZE_T i = 0; i + 24 < g_image_size; i += 4) {
+    DWORD *col = (DWORD *) (g_base + i);
+    if (col[3] != td_rva || col[0] != 1 || col[1] != offset) continue;
+    ULONGLONG col_va = (ULONGLONG) (ULONG_PTR) col;
+    for (SIZE_T j = 0; j + 16 < g_image_size; j += 8)
+      if (*(ULONGLONG *) (g_base + j) == col_va) return (void **) (g_base + j + 8);
+  }
+  return NULL;
+}
+
+/* ---- lobby session settings (to start the mission of a save) ----
+ * The lobby's MAPS dialog applies its choices with apply(session, config) (client 1.069 0xc5a1b0, 1.067 0xc39e90):
+ * config +0/+1 flags, +8 password, +0x28 int, +0x30 mode, +0x50 map, +0x70/+0x74 ints, +0x78 info, +0x98 flag.
+ * The last config is kept (strings copied) so the host can apply the same settings with another map. */
+typedef struct {
+  BYTE head[8];
+  char password[64], mode[128], map[256], info[256];
+  INT32 i28, i70, i74;
+  BYTE b98;
+  void *session;
+  int valid;
+} SessionConfig;
+static SessionConfig g_session_cfg;
+/* host: the lobby map of the running mission ("<mission>:<n>"), when the lobby settings are known */
+static const char *lobby_map_of(const char *mission)
+{
+  size_t n = strlen(mission);
+  if (!g_session_cfg.valid || n == 0 || _strnicmp(g_session_cfg.map, mission, n) != 0 || g_session_cfg.map[n] != ':') return NULL;
+  return g_session_cfg.map;
+}
+typedef char (*ApplyFn)(void *session, void *config);
+static ApplyFn g_apply_orig;
+static void *g_apply_orig_raw;
+static int on_session_apply(void *session, void *config)
+{
+  BYTE *c = (BYTE *) config;
+  SessionConfig s;
+  memset(&s, 0, sizeof s);
+  safe_read(c, s.head, 8);
+  msvc_cstr((MsvcString *) (c + 0x08), s.password, sizeof s.password);
+  msvc_cstr((MsvcString *) (c + 0x30), s.mode, sizeof s.mode);
+  msvc_cstr((MsvcString *) (c + 0x50), s.map, sizeof s.map);
+  msvc_cstr((MsvcString *) (c + 0x78), s.info, sizeof s.info);
+  safe_read(c + 0x28, &s.i28, 4);
+  safe_read(c + 0x70, &s.i70, 4);
+  safe_read(c + 0x74, &s.i74, 4);
+  safe_read(c + 0x98, &s.b98, 1);
+  s.session = session;
+  s.valid = 1;
+  g_session_cfg = s;
+  logf_("lobby: session settings applied: mode '%s', map '%s', players %d, info '%.120s', %d/%d/%d/%d/%d/%d (password %s)",
+        s.mode, s.map, s.i28, s.info, s.head[0], s.head[1], s.i70, s.i74, s.b98, (int) (session != NULL), s.password[0] ? "set" : "none");
+  return 0;
+}
+static void set_msvc(BYTE *at, const char *text, char **heap)
+{
+  MsvcString *m = (MsvcString *) at;
+  size_t len = strlen(text);
+  memset(m, 0, sizeof *m);
+  if (len <= 15) { memcpy(m->u.buf, text, len + 1); m->cap = 15; }
+  else {
+    *heap = (char *) malloc(len + 1);
+    if (*heap == NULL) return;
+    memcpy(*heap, text, len + 1);
+    m->u.ptr = *heap;
+    m->cap = len;
+  }
+  m->size = len;
+}
+/* The lobby's MAPS dialog changes the settings of a running session like this: a new session object (alloc 0x7c8 +
+ * constructor, client 1.069 0xc599c0), apply(new, config), then its callback sends it to the server with
+ * update(service, new) (0xc9b130: message 0x51); the server changes the session of every peer. */
+typedef void *(*AllocFn)(size_t size);
+typedef void *(*CtorFn)(void *mem);
+typedef void (*UpdateFn)(void *service, void *session);
+static AllocFn g_session_alloc;
+static CtorFn g_session_ctor;
+static UpdateFn g_session_update;
+/* session creation: mov ecx,7C8h; mov [rbp+18h],r14b; call alloc; test rax,rax; je; mov rcx,rax; call ctor;
+ * mov rdi,rax; jmp; mov rdi,r14; lea rdx,[rbp-80h]; mov rcx,rdi; call apply */
+static const int SIG_NEW_SESSION[] = {
+  0xB9,0xC8,0x07,0x00,0x00,0x44,0x88,0x75,0x18,0xE8,W,W,W,W,0x48,0x85,0xC0,0x74,0x0D,0x48,0x8B,0xC8,0xE8,W,W,W,W,
+  0x48,0x8B,0xF8,0xEB,0x03,0x49,0x8B,0xFE,0x48,0x8D,0x55,0x80,0x48,0x8B,0xCF,0xE8 };
+/* MAPS dialog callback: mov rdx,[rdx]; mov rbx,rcx; mov rcx,[rcx+8]; mov rcx,[rcx+100h]; call update */
+static const int SIG_SESSION_UPDATE[] = { 0x48,0x8B,0x12,0x48,0x8B,0xD9,0x48,0x8B,0x49,0x08,0x48,0x8B,0x89,0x00,0x01,0x00,0x00,0xE8 };
+
+/* host, lobby ready: if the save to load is of another mission, send the lobby settings with its map.
+ * Returns 1 switched, 0 nothing to do, -1 impossible (the automatic start is cancelled). */
+static int switch_lobby_map(void *svc)
+{
+  if (!g_session_cfg.valid || g_apply_orig == NULL || g_session_alloc == NULL || g_session_update == NULL) {
+    logf_("ERROR: saves: lobby settings unknown: cannot switch the map to '%s': choose it and start by hand", g_switch_map);
+    return -1;
+  }
+  if (_stricmp(g_session_cfg.map, g_switch_map) == 0) return 0;
+  void *session = g_session_alloc(0x7c8);
+  if (session == NULL) return -1;
+  session = g_session_ctor(session);           /* kept: the game may hold it (as the dialog's own, 2 KB) */
+  __attribute__((aligned(16))) BYTE cfg[0xA0];
+  memset(cfg, 0, sizeof cfg);
+  char *h[4] = { NULL, NULL, NULL, NULL };
+  memcpy(cfg, g_session_cfg.head, 8);
+  set_msvc(cfg + 0x08, g_session_cfg.password, &h[0]);
+  set_msvc(cfg + 0x30, g_session_cfg.mode, &h[1]);
+  set_msvc(cfg + 0x50, g_switch_map, &h[2]);
+  set_msvc(cfg + 0x78, g_session_cfg.info, &h[3]);
+  *(INT32 *) (cfg + 0x28) = g_session_cfg.i28;
+  *(INT32 *) (cfg + 0x70) = g_session_cfg.i70;
+  *(INT32 *) (cfg + 0x74) = g_session_cfg.i74;
+  cfg[0x98] = g_session_cfg.b98;
+  logf_("saves: lobby map '%s' -> '%s' (the save's mission)", g_session_cfg.map, g_switch_map);
+  char ok = on_session_apply(session, cfg) == 0 ? g_apply_orig(session, cfg) : 0;   /* the hook records it */
+  for (int i = 0; i < 4; i++) free(h[i]);
+  if (!ok) { logf_("ERROR: saves: the lobby refused map '%s'", g_switch_map); return -1; }
+  g_session_update(svc, session);
+  logf_("saves: new lobby settings sent to the server");
+  return 1;
+}
+static const int SIG_SESSION_APPLY[] = {
+  0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xEC,0x50,0x48,0x8B,0xFA,
+  0x48,0x8B,0xD9,0xE8,W,W,W,W,0x48,0x8D,0x57,0x08,0x48,0x8D,0x4C,0x24,0x30,0x48,0x8B,0x70,0x28,0xE8 };
+
+/* game menu builder: call is_network_session; test al,al; jne <skip>; test dil,dil; jne; lea rcx,["button/save"] */
+static const int SIG_MENU_NETCHECK[] = {
+  0xE8,W,W,W,W,0x84,0xC0,0x0F,0x85,W,W,W,W,0x40,0x84,0xFF,0x0F,0x85,W,W,W,W,0x48,0x8D,0x0D,W,W,W,W,0xE8 };
+/* game control manual save: push rbx; sub rsp,50h; mov rbx,rdx; call; test rax,rax; je; call; mov rcx,[rax+..];
+ * call is_campaign; test al,al; je; call; mov rcx,rax; lea rdx,["gc:svcmpgn"] */
+static const int SIG_MANUAL_SAVE[] = {
+  0x40,0x53,0x48,0x83,0xEC,0x50,0x48,0x8B,0xDA,0xE8,W,W,W,W,0x48,0x85,0xC0,0x74,W,0xE8,W,W,W,W,0x48,0x8B,0x88,W,W,
+  0x00,0x00,0xE8,W,W,W,W,0x84,0xC0,0x74,W,0xE8,W,W,W,W,0x48,0x8B,0xC8,0x48,0x8D,0x15 };
+/* Save button state: cmp [GameProgress],2; je; call <test>; mov edx,1; test al,al; je */
+static const int SIG_MENU_SAVE_STATE[] = {
+  0x83,0x3D,W,W,W,W,0x02,0x74,0x0E,0xE8,W,W,W,W,0xBA,0x01,0x00,0x00,0x00,0x84,0xC0,0x74,0x03 };
+/* load dialog, event 10: mov rcx,[rdi+1C8h]; mov edx,-1; call <list item> */
+static const int SIG_LOAD_LIST_ITEM[] = { 0x48,0x8B,0x8F,0xC8,0x01,0x00,0x00,0xBA,0xFF,0xFF,0xFF,0xFF,0xE8 };
+static void *g_manual_save_orig;
+
+static void install_host_menu(void)
+{
+  ipc_create();
+  BYTE *nc = NULL, *ms = NULL, *li = NULL;
+  int a = scan(SIG_MENU_NETCHECK, COUNT(SIG_MENU_NETCHECK), &nc);
+  int b = scan(SIG_MANUAL_SAVE, COUNT(SIG_MANUAL_SAVE), &ms);
+  int c = scan(SIG_LOAD_LIST_ITEM, COUNT(SIG_LOAD_LIST_ITEM), &li);
+  void **vl = find_vtable(".?AVeGUI_LoadGameDialog@GUI2@@");
+  if (a != 1 || b != 1 || c < 1 || vl == NULL) {
+    logf_("ERROR: saves: host menu signatures %d/%d/%d, load dialog %p: menu saves disabled", a, b, c, (void *) vl);
+    return;
+  }
+  g_list_item = (ListItemFn) call_target(li + 12);
+  if (!redirect_call(nc, (void *) menu_is_network, (void **) &g_menu_net_orig)) { logf_("ERROR: saves: menu check not redirected"); return; }
+  {
+    BYTE *ss = NULL;
+    int k = scan(SIG_MENU_SAVE_STATE, COUNT(SIG_MENU_SAVE_STATE), &ss);
+    if (k == 1 && redirect_call(ss + 9, (void *) menu_save_disabled, (void **) &g_menu_save_off_orig))
+      logf_("saves: Save button state at +0x%llx", (unsigned long long) (ss + 9 - g_base));
+    else
+      logf_("ERROR: saves: Save button state signature matches %d: the button stays disabled", k);
+  }
+  install_entry_hook(ms, 6, on_manual_save, &g_manual_save_orig, "saves: menu save");
+  {
+    BYTE *rc = NULL;
+    int k = scan(SIG_RESTART_CONFIRM, COUNT(SIG_RESTART_CONFIRM), &rc);
+    if (k == 1) install_entry_hook(rc, 5, on_restart_confirm, &g_restart_yes_orig, "saves: menu restart (confirmed)");
+    else logf_("ERROR: saves: restart confirmation signature matches %d", k);
+  }
+  replace_slot(vl, 34, (void *) on_load_dialog_event, (void **) &g_load_dlg_orig);
+  {
+    BYTE *ap = NULL;
+    int k = scan(SIG_SESSION_APPLY, COUNT(SIG_SESSION_APPLY), &ap);
+    BYTE *ns = NULL, *up = NULL;
+    int k2 = scan(SIG_NEW_SESSION, COUNT(SIG_NEW_SESSION), &ns);
+    int k3 = scan(SIG_SESSION_UPDATE, COUNT(SIG_SESSION_UPDATE), &up);
+    if (k == 1 && k2 == 1 && k3 == 1 && call_target(ns + 0x2A) == ap) {
+      g_session_alloc = (AllocFn) call_target(ns + 9);
+      g_session_ctor = (CtorFn) call_target(ns + 0x16);
+      g_session_update = (UpdateFn) call_target(up + 0x11);
+    } else
+      logf_("ERROR: lobby: session signatures %d/%d/%d: loading a save of another mission needs the map chosen by hand", k, k2, k3);
+    if (k == 1 && install_entry_hook(ap, 5, on_session_apply, &g_apply_orig_raw, "lobby: session settings"))
+      g_apply_orig = (ApplyFn) g_apply_orig_raw;
+    else if (k != 1) logf_("ERROR: lobby: session settings signature matches %d", k);
+  }
+  {
+    BYTE *so = NULL;
+    int k = scan(SIG_SCAN_SORT, COUNT(SIG_SCAN_SORT), &so);
+    if (k == 1 && redirect_call(so + 26, (void *) on_scan_sort, (void **) &g_scan_sort_orig))
+      logf_("saves: save list filter at +0x%llx", (unsigned long long) (so + 26 - g_base));
+    else
+      logf_("ERROR: saves: save list sort signature matches %d: lists not filtered", k);
+    BYTE *s2 = NULL;
+    k = scan(SIG_SCAN_SORT2, COUNT(SIG_SCAN_SORT2), &s2);
+    BYTE *stub = k == 1 ? alloc_near_module(0x40) : NULL;
+    if (stub) {
+      /* slot (8 bytes); mov [rip-15],r14 (the slot); jmp on_scan_sort2 */
+      BYTE *call = s2 + 26, *code = stub + 8;
+      memset(stub, 0, 8);
+      code[0] = 0x4C; code[1] = 0x89; code[2] = 0x35; *(INT32 *) (code + 3) = (INT32) (stub - (code + 7));
+      code[7] = 0xFF; code[8] = 0x25; *(INT32 *) (code + 9) = 0; *(void **) (code + 13) = (void *) on_scan_sort2;
+      FlushInstructionCache(GetCurrentProcess(), stub, 0x40);
+      g_scan2_owner = (BYTE **) stub;
+      g_scan_sort2_orig = (SortFn) call_target(call);
+      BYTE c[5] = { 0xE8, 0, 0, 0, 0 };
+      *(INT32 *) (c + 1) = rel32(call + 5, code);
+      if (write_code(call, c, 5)) logf_("saves: campaign save list filter at +0x%llx", (unsigned long long) (call - g_base));
+    } else
+      logf_("ERROR: saves: campaign save list sort signature matches %d", k);
+  }
+  {
+    BYTE *dl = NULL;
+    int k = scan(SIG_DIALOG_LOAD, COUNT(SIG_DIALOG_LOAD), &dl);
+    if (k == 1) install_entry_hook(dl, 5, on_dialog_load, &g_dialog_load_orig, "saves: menu load (confirmed)");
+    else logf_("ERROR: saves: dialog load signature matches %d", k);
+  }
+  logf_("saves: host menu ready: menu check +0x%llx, load dialog handler +0x%llx",
+        (unsigned long long) (nc - g_base), (unsigned long long) ((BYTE *) g_load_dlg_orig - g_base));
 }
 /* start button: push rbx; sub rsp,20h; mov rbx,rcx; mov rcx,[rcx+100h]; call session_of; mov rcx,rax;
  * call can_start; test al,al; je; mov dl,1; mov rcx,rbx; call; mov rcx,[rbx+198h] ... call service */
@@ -1281,104 +2456,43 @@ static DWORD WINAPI watchdog_thread(LPVOID unused)
   return 0;
 }
 
-/* ------------------------------------------------------------------ mission patch at load time */
-/*
- * The Save / Reload buttons are added to the mission text when the game reads it, so they work on top of any
- * mod that replaces the missions (the data mod only ships icons and texts).  Every SDL text file (.mi, .set,
- * .def ...) goes through eSDLReader (client 0x66a9f0, same code in the server): it reads the whole file into the
- * std::string at source+0x98 (assign(size + 1, 0) at 0x66bcc0, then the stream read) and then calls the
- * lexer init (0x66b290); the file path is the std::string at source+0xc0.  The init call is redirected (the shared,
- * chained hook of common/goh_sdl_hook.h, so other mods that change text files work together with this one): for
- * every .mi under map/single/ the text is replaced by mp_patch() of it (same output as the old generated data mod),
- * using the game's own assign() so the game frees it with its own allocator.  Every peer patches the same file
- * the same way, so the coop scripts stay identical.  Checkpoint archives (mission.scn) are never touched.
- *
- * Multiplayer only: the dedicated server (it only exists in network games) always patches; the game client
- * patches only while a network session exists (is_network_session: the session global != 0, the same test
- * that turns {"autosave"} off in coop), so single player missions have no Save / Reload buttons.  A coop
- * client reads the mission after joining, so it and the server patch the same missions.
- */
-#include "mission_patch.h"
-#include "../../common/goh_sdl_hook.h"   /* shared with the other mods that change text files (chained hooks) */
-
-static BoolFn g_patch_is_network;   /* client: is_network_session; NULL on the server = always patch */
+/* ------------------------------------------------------------------ network test */
+/* Since 2.0 the mod no longer changes the missions (the menu Save / Load of the host replaced the reinforcement
+ * panel buttons): the client only needs is_network_session (the first call of eCmd_autosave::execute). */
 static int g_patch_client;
-static volatile LONG g_missions_patched, g_paths_logged;
-
-static int is_mission_path(const char *p)
+static void find_network_test(int kind)
 {
-  char low[512];
-  size_t n = strlen(p);
-  if (n >= sizeof low) return 0;
-  for (size_t i = 0; i <= n; i++) {
-    char c = p[i];
-    low[i] = (char) (c == '\\' ? '/' : (c >= 'A' && c <= 'Z' ? c + 32 : c));
-  }
-  return n > 3 && strcmp(low + n - 3, ".mi") == 0 && strstr(low, "map/single/") != NULL;
-}
-
-static void on_sdl_text(const char *path, MsvcString *text)
-{
-  if (is_mission_path(path) && g_patch_client && !g_patch_is_network()) {
-    logf_("mission patch: '%s' left as is (not a network game: no Save / Reload in single player)", path);
-  } else if (is_mission_path(path)) {
-    const char *data;
-    size_t len;
-    goh_sdl_get_text(text, &data, &len);
-    size_t out_len = 0;
-    const char *why = NULL;
-    char *patched = mp_patch(data, len, &out_len, &why);
-    if (patched) {
-      if (goh_sdl_set_text(text, patched, out_len)) {
-        LONG n = InterlockedIncrement(&g_missions_patched);
-        logf_("mission patch: '%s' %llu -> %llu bytes [#%ld]", path, (unsigned long long) len,
-              (unsigned long long) out_len, (long) n);
-      } else {
-        logf_("ERROR: mission patch: '%s' string assign failed (size %llu)", path, (unsigned long long) text->size);
-      }
-      free(patched);
-    } else {
-      logf_("mission patch: '%s' left as is (%s)", path, why ? why : "?");
-    }
-  } else if (InterlockedIncrement(&g_paths_logged) <= 3) {
-    logf_("mission patch: SDL file '%s' (not a mission)", path);
-  }
-}
-
-static void install_mission_patch(int kind)
-{
-  if (kind == GOH_GAME) {
-    /* is_network_session = the first call of eCmd_autosave::execute */
-    BYTE *fn = NULL;
-    int k = scan(SIG_AUTOSAVE_EXEC, COUNT(SIG_AUTOSAVE_EXEC), &fn);
-    if (k != 1) { logf_("ERROR: mission patch: autosave command signature found %d times: buttons disabled", k); return; }
-    g_patch_is_network = (BoolFn) (fn + 0x16 + *(INT32 *) (fn + 0x12));
-    g_patch_client = 1;
-  }
-  if (!goh_sdl_hook(on_sdl_text)) { logf_("ERROR: mission patch: SDL reader not hooked: buttons disabled"); return; }
-  logf_("mission patch: %s", g_patch_client ? "network games only" : "always");
-  if (g_patch_client)
-    logf_("mission patch: is_network_session +0x%llx", (unsigned long long) ((BYTE *) g_patch_is_network - g_base));
+  if (kind != GOH_GAME) return;
+  BYTE *fn = NULL;
+  int k = scan(SIG_AUTOSAVE_EXEC, COUNT(SIG_AUTOSAVE_EXEC), &fn);
+  if (k != 1) { logf_("ERROR: autosave command signature found %d times: menu saves disabled", k); return; }
+  g_patch_is_network = (BoolFn) (fn + 0x16 + *(INT32 *) (fn + 0x12));
+  g_patch_client = 1;
+  logf_("is_network_session +0x%llx", (unsigned long long) ((BYTE *) g_patch_is_network - g_base));
 }
 
 static void mod_start(int kind)
 {
-  install_mission_patch(kind);
+  find_network_test(kind);
   if (kind == GOH_GAME) {
-    install_checkpoint("coop_ckpt");
+    install_checkpoint();
     install_save_render_skip();
     install_reload("client", 0);
     install_entity_map_fix();
     install_auto_restart();
+    install_host_menu();
   } else {
     /* the dedicated server has no renderer: no save screenshot at all */
-    if (install_checkpoint("coop_ckpt_srv")) { disable_save_screenshot(); disable_screenshot_view(); g_replicate = find_replication(); }
+    if (install_checkpoint()) { disable_save_screenshot(); disable_screenshot_view(); g_replicate = find_replication(); }
     install_reload("server", 1);
     install_script_threads();
+    install_server_requests();
     install_entity_map_fix();
   }
   install_failfast_logger();
   HANDLE th = CreateThread(NULL, 0, watchdog_thread, NULL, 0, NULL);
+  if (th) CloseHandle(th);
+  th = CreateThread(NULL, 0, steam_prefix_thread, NULL, 0, NULL);
   if (th) CloseHandle(th);
 }
 

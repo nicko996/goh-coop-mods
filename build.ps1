@@ -19,7 +19,7 @@ $flags = @("-target", "x86_64-windows-gnu", "-shared", "-O2", "-s", "-Wall", "-W
 $targets = @(
     @{ src = "loader\version_proxy.c";                 dll = Join-Path $out  "version.dll";         libs = @() },
     @{ src = "mods\coop-game-speed\coop_game_speed.c"; dll = Join-Path $mods "coop_game_speed.dll"; libs = @("-luser32") },
-    @{ src = "mods\coop-checkpoint\coop_checkpoint.c"; dll = Join-Path $mods "coop_checkpoint.dll"; libs = @("-luser32") },
+    @{ src = "mods\coop-checkpoint\coop_checkpoint.c"; dll = Join-Path $mods "coop_checkpoint.dll"; libs = @("-luser32", "-lshell32") },
     @{ src = "mods\loot-highlight\loot_highlight.c";   dll = Join-Path $mods "loot_highlight.dll";  libs = @("-luser32") },
     @{ src = "mods\inspect-preview\inspect_preview.c"; dll = Join-Path $mods "inspect_preview.dll"; libs = @("-luser32") },
     @{ src = "mods\historical-doctrine\historical_doctrine.c"; dll = Join-Path $mods "historical_doctrine.dll"; libs = @("-luser32") }

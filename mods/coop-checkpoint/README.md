@@ -1,109 +1,101 @@
 # Coop Checkpoint
 
-Mid-mission saves in coop. Vanilla coop has no saving at all: if the mission goes wrong you start over.
+Saving and loading in coop, the way single player does it. Vanilla coop has no saving at all: if the mission goes
+wrong you start over.
 
-- **Save**: every PC saves the current battle state at the same simulation step. A new checkpoint
-  overwrites the previous one. The mission's own autosaves become checkpoints too.
-- **Reload**: the host's game leaves the match and starts the same mission again automatically, and
-  every PC loads the checkpoint instead of the mission start, with units, triggers and objectives restored.
+- **Save** in the host's **Esc menu** opens the game's own save dialog: any name, as many saves as you like, each
+  with its screenshot.
+- **Load** in the Esc menu opens the game's own load dialog with the coop saves (single-player saves stay in
+  single player and the other way round). It works after a defeat too, days later, after restarting the game,
+  and for a save of **another mission**: the host's game switches the lobby to that mission by itself.
+- **Restart** starts the current mission again.
+- The missions' own **autosaves** work in coop: they rotate in `coop_autosave1` … `coop_autosave5` (with the
+  game's *Autosave* option, like single player).
 
-Checkpoints live only for the current mission session: they're meant for "retry from here", not for saving
-and continuing another day.
+Only the **host** saves and loads; the other players don't see the commands.
 
-**Every player in the match needs it**: the DLL **and** the `coop_checkpoint` data mod enabled (the mod list
-must match anyway to join).
+**Every player in the match needs the DLL.** Nothing to enable in *Options › Mods*: there is no data mod.
 
 ## Install
 
 1. Extract `goh-coop-checkpoint-v*.zip` into the game folder (see the [main README](../../README.md)). Files:
-   `binaries\x64\version.dll`, `binaries\x64\goh_mods\coop_checkpoint.dll`, `mods\coop_checkpoint\`,
-   `gohse\mods\goh_dll_mods\`.
-2. In the game: *Options › Mods* → enable **coop_checkpoint**.
+   `binaries\x64\version.dll`, `binaries\x64\goh_mods\coop_checkpoint.dll`, `gohse\mods\goh_dll_mods\`.
+2. Upgrading from 1.x: disable and delete `mods\coop_checkpoint` (the old data mod with the panel buttons).
 
 With [GOHSE](https://github.com/nature2468/gohse) installed, keep GOHSE's `version.dll` (don't overwrite it):
-the script in `gohse\mods\goh_dll_mods` loads the mod, from 1.0.4. See
+the script in `gohse\mods\goh_dll_mods` loads the mod. See
 [Together with GOHSE](../../README.md#together-with-gohse-gates-of-hell-script-extender).
 
-Works with other mods that change the missions (for example a new skirmish doctrine), in any mod-list order:
-the buttons are added to whatever mission the game loads. From 1.0.3 the hook on the game's text reader is the
-shared one of `common/goh_sdl_hook.h`, so it also works together with DLL mods that patch the missions in memory,
-such as [Historical Doctrine](../historical-doctrine/README.md).
+Works in every mission, including missions of other mods: nothing in the missions is changed.
 
 ## Use
 
-In a **multiplayer** (coop) campaign or skirmish mission open the **reinforcement panel**. There are two new
-buttons (single-player missions don't get them):
+In a **multiplayer** (coop) campaign or skirmish mission the host presses **Esc**:
 
-- **Save** (10 s cooldown).
-- **Reload**. Any player can press it. After about 2 s the host's game leaves the match, waits for
-  the lobby and starts the same mission again. Every PC then loads its own checkpoint.
+- **Save** → the save dialog → **Save**. Every PC writes the game state at the same simulation step.
+- **Load** → pick a save → **Load** → **Yes**. The host's game leaves the match, sets the lobby to the save's
+  mission if needed and starts it; every PC loads the save instead of the mission start.
+- **Restart** → **Yes**: the same mission from the beginning.
 
-The saved files are in `Documents\My Games\gates of hell\profiles\<id>\save\`: `coop_ckpt.sav` (each player)
-and `coop_ckpt_srv.sav` (the host's local server). A reload request is armed in
-`%TEMP%\coop_checkpoint_reload_<client|server>.txt` and expires after 15 minutes.
+The files are in `Documents\My Games\gates of hell\profiles\<id>\save\`:
+
+| File | What |
+|---|---|
+| `<name>.sav` | the host's save (shown in the load dialog) |
+| `coopsrv_<id>.sav` | the same save of the host's local server |
+| `coopcli_<id>.sav` | the same save on the other players' PCs |
+| `<save>.coopmeta` | mission, players' ids and lobby map of a save (every PC, for its own file) |
+| `coop_saves.txt` | the host's list of coop saves (what the coop load dialog shows) |
+| `coop_missions.txt` | players' ids of every mission started on this PC |
 
 ## How it works
 
-Found by reverse engineering, game v1.067. Every peer of the lockstep simulation (each player's game and the
-host's local dedicated server) runs the DLL.
+Found by reverse engineering, game v1.069 (also 1.067). Every peer of the lockstep simulation (each player's game
+and the host's local dedicated server) runs the DLL.
 
-**Save**
-- The data mod's button runs the mission-script command `{"autosave"}`. Its `eCmd_autosave::execute` starts
-  with an `is_network_session` check, so in coop it does nothing. The DLL hooks it.
-- In coop the mission script runs only on the dedicated server. When the command runs there, the server's DLL
-  calls `Save::CreateSave` synchronously inside the quant, on the simulation thread. It builds the save
-  manager first, because the server never builds it. It then replicates the command to the clients as an
-  `eSceneActionCommand` (net id 0x67). Each client runs it at the same point of its own command stream and
-  saves too.
-- The client's save screenshot renders with D3D on the calling thread, which can hang on the simulation
-  thread, so it's skipped during checkpoints. The server has no renderer at all.
-- On the server, trigger actions are written only if the "currently executing script thread" global is
-  cleared during the save, so the DLL clears it for the duration.
+**Menu.** The game menu builds Save, Load and Restart only when `is_network_session` is false: the DLL redirects
+that check (and the Save button's second disable test) for the host. The save dialog's manual save, the load
+dialog's Load (event 10 and the confirmed load) and the Restart confirmation are hooked: in a coop match they send
+the request to the host's local dedicated server through shared memory (`Local\goh_coop_checkpoint_<game pid>`).
+The save list filter (the sort call inside `Save::ScanSaves`) shows only the coop saves in a network game and
+hides them in single player.
 
-**Reload**
-- **Reload** runs `{"achievement" {name rus_skirmish1_easy} {nation coop_ckpt_reload}}`. The game
-  forwards achievement commands to every client and unlocks nothing in a network game. The DLL recognises
-  the `nation` string and writes the marker file.
-- The host's game then leaves the match (the confirm handler of *close game* / *abandon campaign*) and presses
-  the lobby's start button itself.
-- At the next start of that mission the scene loader is hooked: it builds the load paths from the checkpoint
-  archive exactly like *Load game* does.
-- Fixes a reloaded match needs:
-  - **Quant clock:** every peer puts its clock back to the same whole second, and the server's master quant
-    scheduler starts there. Otherwise clients would drop the server's commands as "late".
-  - **Player ids:** the game gives the humans the ids after the highest unit owner, so each reload moved them
-    up by the number of players (4,5 → 6,7 → 8,9, max 18). The DLL records the ids at a normal start and maps
-    the owners back while a checkpoint loads.
-  - **Unit control:** after a reload the data mod's script re-runs `autoassign` for the coop player slots.
-  - **Entity map:** after a reload some entity ids are missing from the game's id → entity map. Unregistering
-    one would erase the map's head node (heap corruption `c0000374` when leaving the match), so that erase is
-    skipped.
-  - **Running scripts:** the checkpoint keeps every running script thread (a trigger's actions in progress:
-    delays, loops, countdowns) and the reload resumes them. The thread that runs the autosave itself was missing:
-    while a statement executes the game clears the thread's current statement, and a trigger whose first actions
-    run at once isn't in the thread list yet. During the save the DLL gives it back its autosave statement (and,
-    if needed, a temporary place in the list). After a reload that thread runs the autosave again: the DLL
-    recognises it, doesn't save, starts `[coop_ckpt]/after_reload` at once and lets the rest of the trigger go on.
-- **Reload after a defeat:** a lost mission sets the game progress to 2 and the trigger fire function then does
-  nothing, so the Reload button's trigger never ran. The server's DLL hooks that function and runs the
-  `[coop_ckpt]/click_reload` trigger with the progress briefly set back to 0; its first action (the reload
-  request) runs inside the fire.
+**Save.** The server saves inside its quant (`Save::CreateSave`, on the simulation thread) and sends
+`{"achievement" {nation "cs:S<id>"}}` (made by the game's script-command factory, replicated as
+`eSceneActionCommand` 0x67) to every client, which saves at the same point of its command stream. The mission
+command `{"autosave"}`, a no-op in network games, does the same on the server. On the server, trigger actions are
+written only with the "current script thread" global cleared, so the DLL clears it during the save; the thread
+running the autosave itself gets its statement back so the rest of its trigger is saved too. The host's
+screenshot is written on the main thread while the simulation waits (the scene render can't run on the
+simulation thread); the other copies have none.
+
+**Load.** `cs:L<id>` arms the load on every peer (marker `%TEMP%\coop_checkpoint_reload_<client|server>.txt`).
+The host's game leaves the match (*close game* / *abandon campaign*), and in the lobby, if the save is of another
+mission, applies the lobby settings with the save's map the way the lobby's MAPS dialog does (new session object,
+`apply`, update message 0x51 to the server), then presses start. When that mission starts the scene loader builds
+the load paths from the save exactly like *Load game*. Fixes a loaded match needs:
+- **Quant clock:** every peer sets its clock to the server's save time and the server's master quant scheduler
+  starts there, otherwise clients drop the server's commands as "late".
+- **Player ids:** the humans get the ids after the highest unit owner, so each load would move them up. The DLL
+  starts them where they started at a normal start of that mission (from the save's metadata), so every player
+  owns their units again.
+- **Entity map:** while a save loads, the client gives some of its client-only decoration pieces a provisional id
+  that is the saved id of another piece; the game's id -> entity map then loses keys (the game erases a key without
+  checking whose it is), and leaving the match erased the map's head node (heap corruption `c0000374`). The DLL
+  makes both erase sites remove only the entity's own key. The entities the server knows have the same ids on every
+  PC (checked in the save files).
+- **Running scripts:** running script threads (delays, loops, countdowns) are restored; the thread that ran the
+  autosave is recognised and doesn't save again.
 
 ## Known limitations
 
-- Checkpoints are session-only: the files stay on disk, but loading them is only automatic through
-  **Reload** in the same mission.
-- All players need the same DLL version and the same data mod.
-- Diagnostics in the log: a watchdog logs the stacks if a checkpoint save or load takes more than 4 s (loading a
-  big mission can legitimately take 10–15 s), and a fatal-exception logger records heap corruption.
+- Every player needs the same DLL version.
+- A player who joins must have their own copy of the save (saved in the same match).
+- Loading goes through the lobby (automatically): it takes about as long as starting the mission.
+- Diagnostics in the log: a watchdog logs the stacks if a save or load takes more than 4 s (loading a big mission
+  can legitimately take 10–15 s), and a fatal-exception logger records heap corruption.
 
 ## Files
 
 - `coop_checkpoint.c`: the DLL.
-- `mission_patch.h`: the mission patch the DLL applies in memory to every `map/single/**/*.mi` it reads (buttons,
-  events declared in `{Helpers}`, triggers, the mission's own `{"autosave"}` calls). The hook sits in the game's
-  SDL text reader (`eSDLReader`, after the whole file is read into a string and before the lexer starts). The
-  dedicated server always patches; the game client only while a network session exists.
-- `data/make_coop_checkpoint_mod.py`: generates the `coop_checkpoint` data mod (localisation in English and Italian,
-  button icons). Its `patch()` is the reference for `mission_patch.h` (`tools/test_mission_patch.py`).
 - Logs: `%TEMP%\goh_coop_checkpoint_call_to_arms.exe.log`, `%TEMP%\goh_coop_checkpoint_call_to_arms_server.exe.log`.
