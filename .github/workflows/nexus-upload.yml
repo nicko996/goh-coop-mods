@@ -69,6 +69,7 @@ jobs:
             echo "zip=goh-$mod-v$version.zip"
             echo "version=$version"
             echo "name=$name"
+            echo "display=${name//&/ and }"   # Nexus names allow only letters, digits, space and _'().-
             echo "file_id=$file_id"
             echo "mod_id=$mod_id"
           } >> "$GITHUB_OUTPUT"
@@ -102,7 +103,7 @@ jobs:
           file_id: ${{ steps.mod.outputs.file_id }}
           filename: ${{ steps.mod.outputs.zip }}
           version: ${{ steps.mod.outputs.version }}
-          display_name: ${{ steps.mod.outputs.name }} ${{ steps.mod.outputs.version }}
+          display_name: ${{ steps.mod.outputs.display }} ${{ steps.mod.outputs.version }}
           category: main
           archive_existing_version: false
           update_mod_version: true
