@@ -7,7 +7,7 @@ Install only the ones you want. They also work together with
 | Mod | What it does | Who needs it |
 |---|---|---|
 | [Coop Game Speed](mods/coop-game-speed/README.md) | The **Backspace** "Game speed" menu works in coop, and the whole match follows the chosen speed | **Only the host** |
-| [Coop Checkpoint](mods/coop-checkpoint/README.md) | **Save**, **Load** and **Restart** in the host's Esc menu in coop, like single player: named saves with screenshots, mission autosaves, any coop save loads (also from another mission) | **Every player** in the match |
+| [Coop Save&Load](mods/coop-checkpoint/README.md) (formerly Coop Checkpoint) | **Save**, **Load** and **Restart** in the host's Esc menu in coop, like single player: named saves with screenshots, mission autosaves, any coop save loads (also from another mission) | **Every player** in the match |
 | [Loot Highlight](mods/loot-highlight/README.md) | The **V** key also outlines crates, empty vehicles and other containers with items, and you can open them from there | Only you (client-side, visual) |
 | [Inspect Preview](mods/inspect-preview/README.md) | With **V** held down, hovering a corpse or container shows its inventory grid, look only | Only you (client-side, visual) |
 | [Historical Doctrine](mods/historical-doctrine/README.md) | A **Historical** doctrine in the 20 skirmish missions (only the units that were really there), compatible with other mission mods such as Spawn Menu | **Every player** in the match |
@@ -51,11 +51,11 @@ this loader: the `version.dll` you copy last replaces the other one. The mods wo
   `<game>\gohse\logs` list the DLLs it loaded (lines with `[nicko996.goh-dll-mods]`).
 - **Without GOHSE:** nothing changes. `version.dll` is this loader and the `gohse` folder does nothing.
 
-This needs Coop Game Speed 1.0.2, Coop Checkpoint 1.0.4, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
+This needs Coop Game Speed 1.0.2, Coop Save&Load 1.0.4, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
 Historical Doctrine 1.0.0, or newer. Under GOHSE the mods are loaded a few seconds later than with this loader,
 right after the game has applied its mods. Made for GOHSE 0.1.2 (Lua API v1) on game version 1.069.0.
 
-> Upgrading Coop Checkpoint from 1.x: version 2 needs no data mod. Disable and delete `mods\coop_checkpoint`
+> Upgrading Coop Checkpoint 1.x to Coop Save&Load: version 2 needs no data mod. Disable and delete `mods\coop_checkpoint`
 > (its Save / Reload panel buttons are gone: saving and loading are in the Esc menu). Upgrading from the old
 > single-DLL builds ("Coop Game Speed v2 + checkpoint", build ≤ 38): the new `version.dll` replaces the old one.
 
@@ -163,7 +163,7 @@ loader/                 version.dll proxy that loads binaries\x64\goh_mods\*.dll
 loader/gohse_bridge/    GOHSE script mod that loads the same DLLs when GOHSE's version.dll is installed
 mods/historical-doctrine/  Historical Doctrine DLL + README, data/ = patch and data-mod generator
 mods/coop-game-speed/   Coop Game Speed DLL + README
-mods/coop-checkpoint/   Coop Checkpoint DLL + README
+mods/coop-checkpoint/   Coop Save&Load DLL + README
 mods/loot-highlight/    Loot Highlight DLL + README
 mods/inspect-preview/   Inspect Preview DLL + README
 tools/package.py        release zips

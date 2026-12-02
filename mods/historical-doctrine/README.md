@@ -40,22 +40,22 @@ Found by reverse engineering, game v1.067. Every peer (each player's game and th
 runs the DLL and patches the same files the same way, so coop stays in sync.
 
 - Every text file the game loads (`.mi`, `.set`, ...) goes through its SDL reader, which reads the whole file into a
-  string and then calls the lexer. The DLL redirects that call (same hook point as Coop Checkpoint). For the
+  string and then calls the lexer. The DLL redirects that call (same hook point as Coop Save&Load). For the
   20 skirmish missions' `0.mi` and `interface.set` it applies the matching patch before the lexer runs.
 - A patch (`*.hdp`, made by `data/make_hd_data.py` from the Workshop mod) is a list of *hunks*: lines to insert
   (and, in `interface.set`, one line to replace), each located by the vanilla lines around it rather than by line
   numbers. Each spot must be found exactly once, first with the lines before and after it, then with only the
   lines after, then only the lines before, so a mod that added something at the same place doesn't break it.
   Lines another mod added at the same spot always end up before ours, whichever mod patched first, so every
-  coop peer gets the same text (`tools/test_hd_coop_order.py` checks this with Coop Checkpoint on all 20 missions).
+  coop peer gets the same text (`tools/test_hd_coop_order.py` checks this with Coop Save&Load on all 20 missions).
   The Historical doctrine itself only **adds** to the mission: new reinforcement entries, triggers, menus and the
   mission option.
 - If any hunk can't be placed (a mod changed that part of the mission too much), the file is left exactly as it
   is and the log says which hunk: the mission then simply has no Historical doctrine. A file that already has the
   doctrine (the Workshop version) is left alone.
 - The hook is the shared one of `common/goh_sdl_hook.h`: every mod that uses it installs under the same named
-  mutex and calls the previous hook after its own work, so they chain instead of overwriting each other. Coop
-  Checkpoint uses it from **1.0.3**: with Coop Checkpoint 1.0.2 or older, update it (the old version hooks the same
+  mutex and calls the previous hook after its own work, so they chain instead of overwriting each other. Coop Save&Load (formerly Coop
+  Checkpoint) uses it from **1.0.3**: with 1.0.2 or older, update it (the old version hooks the same
   call on its own and one of the two can be lost at startup).
 
 ## Known limitations

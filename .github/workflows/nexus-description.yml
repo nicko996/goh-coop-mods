@@ -3,7 +3,8 @@
 # Manual run only. Inputs: the mod id (key of .github/nexus-mods.json) and the action:
 # - get:    saves the page's current summary and BBCode description as the artifact nexus-description-<mod>.
 # - update: sends .github/nexus-descriptions/<mod>.bbcode as the page description (and
-#           .github/nexus-descriptions/<mod>.summary.txt as the summary, if that file exists).
+#           .github/nexus-descriptions/<mod>.summary.txt as the summary and <mod>.name.txt as the page
+#           name, when those files exist).
 #
 # Needs the repository secret NEXUSMODS_API_KEY (Nexus Mods > Site preferences > API keys).
 name: Nexus Mods description
@@ -54,6 +55,10 @@ jobs:
                 '{description: ($d | rtrimstr("\n")), summary: ($s | rtrimstr("\n"))}' > body.json
             else
               jq -n --rawfile d "$src" '{description: ($d | rtrimstr("\n"))}' > body.json
+            fi
+            if [ -s ".github/nexus-descriptions/$MOD.name.txt" ]; then
+              jq --rawfile n ".github/nexus-descriptions/$MOD.name.txt" '. + {name: ($n | rtrimstr("\n"))}' body.json > body2.json
+              mv body2.json body.json
             fi
             code=$(curl -sS -o out/response.txt -w '%{http_code}' -X PATCH \
               -H "apikey: $NEXUSMODS_API_KEY" -H "Content-Type: application/json" \

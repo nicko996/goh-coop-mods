@@ -3,11 +3,13 @@
 Every mod has its own version since 2026-11-01. Release tags are `<mod>-v<version>` (and `loader-v<version>` for
 `version.dll`). Before that, the whole repository used a single version (`v1.0.0`, `v1.0.1`).
 
-Current versions: Coop Game Speed 1.0.2, Coop Checkpoint 2.0.1, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
-Historical Doctrine 1.0.0, loader 1.0.1, GOHSE bridge 1.0.0.
+Current versions: Coop Game Speed 1.0.2, Coop Save&Load 2.0.1 (formerly Coop Checkpoint), Loot Highlight 1.0.3,
+Inspect Preview 1.0.4, Historical Doctrine 1.0.0, loader 1.0.1, GOHSE bridge 1.0.0.
 
-## Coop Checkpoint 2.0.1 (2026-12-03)
+## Coop Save&Load 2.0.1 (2026-12-03)
 
+- **New name: Coop Save&Load** (it was Coop Checkpoint). Same mod and same files: the DLL is still
+  `binaries\x64\goh_mods\coop_checkpoint.dll`, so updating overwrites the old one.
 - **First release of version 2**: it also contains everything of 2.0.0 (saves, loads and restarts in the host's
   Esc menu, like single player) and 1.0.5 below, which were not released on their own. **Every player needs the
   DLL; the data mod is gone**: disable and delete `mods\coop_checkpoint` when you update from 1.x.

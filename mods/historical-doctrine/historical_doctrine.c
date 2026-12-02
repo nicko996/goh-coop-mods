@@ -9,7 +9,7 @@
  * The patches are the files goh_mods\historical_doctrine\*.hdp (made by data/make_hd_data.py from the Workshop
  * mod): for each mission file, the lines to insert and the vanilla lines around each spot.  They are applied in
  * memory by hd_patch.h when the game's text reader (eSDLReader) has read the file and before it parses it, through
- * the shared hook of common/goh_sdl_hook.h (chained with the other mods that use it, e.g. Coop Checkpoint 1.0.3+).
+ * the shared hook of common/goh_sdl_hook.h (chained with the other mods that use it, e.g. Coop Save&Load 1.0.3+).
  * If one spot can't be found the file is left as it is, never half patched.  A file that already has the doctrine
  * (the Workshop mod) is left alone too.
  *

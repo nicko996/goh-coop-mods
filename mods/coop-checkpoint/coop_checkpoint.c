@@ -1,5 +1,5 @@
 /*
- * Coop Checkpoint - Gates of Hell mod DLL (goh_mods\coop_checkpoint.dll)
+ * Coop Save&Load - Gates of Hell mod DLL (goh_mods\coop_checkpoint.dll)
  * =======================================================================
  *
  * Saves in coop as in single player: the host's Esc menu has Save, Load and Restart with the game's own dialogs,

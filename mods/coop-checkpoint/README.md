@@ -1,4 +1,4 @@
-# Coop Checkpoint
+# Coop Save&Load (formerly Coop Checkpoint)
 
 Saving and loading in coop, the way single player does it. Vanilla coop has no saving at all: if the mission goes
 wrong you start over.
