@@ -3,10 +3,25 @@
 Every mod has its own version since 2026-11-01. Release tags are `<mod>-v<version>` (and `loader-v<version>` for
 `version.dll`). Before that, the whole repository used a single version (`v1.0.0`, `v1.0.1`).
 
-Current versions: Coop Game Speed 1.0.2, Coop Checkpoint 1.0.4, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
+Current versions: Coop Game Speed 1.0.2, Coop Checkpoint 2.0.1, Loot Highlight 1.0.3, Inspect Preview 1.0.4,
 Historical Doctrine 1.0.0, loader 1.0.1, GOHSE bridge 1.0.0.
 
-## Coop Checkpoint 2.0.0 (unreleased)
+## Coop Checkpoint 2.0.1 (2026-12-03)
+
+- **First release of version 2**: it also contains everything of 2.0.0 (saves, loads and restarts in the host's
+  Esc menu, like single player) and 1.0.5 below, which were not released on their own. **Every player needs the
+  DLL; the data mod is gone**: disable and delete `mods\coop_checkpoint` when you update from 1.x.
+- **Reinforcements after loading a skirmish save**: only the signaller was left in the reinforcement panel. The
+  host's server lost every mission script variable while it loaded a save (the skirmish doctrine and its menus,
+  captured zones, counters of the campaign missions...), because the game reads them only in its own "load game"
+  path. They are now read back like in single player.
+- **Wrong debris after a load**: destroying a small wall or fence of a building in a loaded match could drop the
+  debris of a whole house. The pieces of map buildings got other ids on the server than on the players' PCs, so the
+  server's orders reached the wrong piece. The server now gives every building piece back the id of the save.
+- The lobby step of a load is shorter: the host leaves the match half a second after the load command and starts
+  as soon as the lobby is ready.
+
+## Coop Checkpoint 2.0.0 (not released on its own, see 2.0.1)
 
 Saving in coop now works like single player. **Every player still needs the DLL; the data mod is gone**: disable
 and delete `mods\coop_checkpoint` when you update.
@@ -25,7 +40,7 @@ and delete `mods\coop_checkpoint` when you update.
 - Fixed the crash when leaving a match that was loaded from a save (the game's id map of the client lost entries
   while the save loaded).
 
-## Coop Checkpoint 1.0.5 (unreleased)
+## Coop Checkpoint 1.0.5 (not released on its own, see 2.0.1)
 
 - **Reload works after a defeat.** Once a mission is lost the game stops every mission trigger, including the
   one behind the Reload button, so after "Mission failed" > Continue the button did nothing. The host's DLL now
@@ -77,7 +92,7 @@ and delete `mods\coop_checkpoint` when you update.
   signal when they are ready (`common/goh_common.h`). Loaded by the bridge they start a few seconds later than
   with the loader, right after the game has applied its mods and before it reads its files again.
 
-## Historical Doctrine 1.0.0 (unreleased)
+## Historical Doctrine 1.0.0 (2026-12-03)
 
 - Works together with **GOHSE** (Gates of Hell Script Extender) through the bridge script the zip installs in
   `gohse\mods\goh_dll_mods` (see GOHSE bridge 1.0.0 above). If you use GOHSE, don't overwrite `version.dll` when

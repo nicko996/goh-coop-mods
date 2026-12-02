@@ -22,7 +22,7 @@ What changed in each version is in the [changelog](CHANGELOG.md).
 
 1. Download the zip of each mod you want from [Releases](../../releases): the newest release of each mod has
    `goh-<mod>-v<version>.zip`, and `goh-all-mods.zip` in the [latest release](../../releases/latest) has the
-   current version of all four.
+   current version of all of them.
 2. Extract each zip into the game folder, the one that contains `binaries` and `mods`, e.g.
    `C:\Program Files (x86)\Steam\steamapps\common\Call to Arms - Gates of Hell`.
    If Windows asks, overwrite `version.dll`: it's the same file in every zip. **If you use GOHSE, don't

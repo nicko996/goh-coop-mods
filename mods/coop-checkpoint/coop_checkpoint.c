@@ -22,7 +22,7 @@
  * Log: %TEMP%\goh_coop_checkpoint_<exe name>.log
  */
 #define GOH_MOD_NAME "coop_checkpoint"
-#define GOH_MOD_VERSION "2.0.0"   /* this mod's own version (release tag <mod-id>-v<version>) */
+#define GOH_MOD_VERSION "2.0.1"   /* this mod's own version (release tag <mod-id>-v<version>) */
 #include "../../common/goh_common.h"
 #include <shlobj.h>
 
@@ -103,7 +103,11 @@ static void remember_checkpoint_path(const char *s, unsigned long long size)
 }
 
 static int g_is_server;
-static volatile LONG g_shot_written;    /* the current checkpoint has its screenshot */
+static volatile LONG g_shot_written;
+static void piece_table_load(const char *host_save, const char *own_save);
+static void piece_table_free(void);
+static volatile LONG g_piece_fixed, g_piece_same, g_piece_moved, g_piece_missing;
+static int g_piece_n;    /* the current checkpoint has its screenshot */
 
 /* "@/profiles/<id>/save/" of this PC (learned from a save path) */
 static char g_save_prefix[400];
@@ -779,6 +783,7 @@ static void server_poll_ipc(void)
       strcpy(g_fallback_mission, m);
       arm_reload();
       g_fallback_mission[0] = 0;
+      piece_table_load(name, file);
       snprintf(text, sizeof text, "cs:L%08x", h);
       ok = send_text_to_clients(text);
     } else
@@ -1374,6 +1379,7 @@ typedef void (*LoaderFn)(void *scene, void *paths);
 typedef void (*PathBuilderFn)(void *scene, void *paths, const MsvcString *archive);
 static LoaderFn g_loader_orig;
 static PathBuilderFn g_path_builder;
+static volatile BYTE *g_vars_load_flag;   /* see SIG_VARS_READER */
 
 /* Trigger (de)serializer (server 0x7aa1a0).  On the dedicated server scripts are serialized in the
  * "state only" mode (SDL context +0x170 = 4 or 5): trigger actions are not written, so a reloaded
@@ -1457,7 +1463,7 @@ static const int SIG_SCHEDULER_START_1069[] = {
 
 static int on_scene_load(void *scene, void *paths)
 {
-  if (paths != NULL) return 0;                          /* load game / editor: untouched */
+  if (paths != NULL) { g_last_load_reload = 0; return 0; }   /* load game / editor: untouched */
   char mission[512];
   msvc_cstr((const MsvcString *) ((BYTE *) scene + 0x18), mission, sizeof mission);
   logf_("scene load: mission '%s'", mission);
@@ -1521,8 +1527,17 @@ static int on_scene_load(void *scene, void *paths)
   else { g_players_base = g_remap_base; g_players_count = g_remap_count; strcpy(g_players_mission, mission); }
   InterlockedIncrement(&g_remap_active);
   g_busy_tid = GetCurrentThreadId(); g_busy_what = "checkpoint load"; g_busy_since = GetTickCount64();
+  BYTE vars_flag = 0;
+  if (g_vars_load_flag) { vars_flag = *g_vars_load_flag; *g_vars_load_flag = 1; }   /* as "load from save" */
   g_loader_orig(scene, block);
+  if (g_vars_load_flag) *g_vars_load_flag = vars_flag;
+  else logf_("RELOAD: script variables flag unknown: the mission variables were not read");
   InterlockedDecrement(&g_remap_active);
+  if (g_is_server) {
+    logf_("RELOAD: building pieces: %ld ids restored, %ld already right, %ld holders moved, %ld not in the host's save (%d links read)",
+          (long) g_piece_fixed, (long) g_piece_same, (long) g_piece_moved, (long) g_piece_missing, g_piece_n);
+    piece_table_free();
+  }
   logf_("RELOAD: %ld actor owners remapped (ids after %d, %d players)", (long) g_remapped, g_remap_base, g_remap_count);
   g_busy_since = 0;
   InterlockedDecrement(&g_full_scripts);
@@ -1547,6 +1562,14 @@ static int on_scene_load(void *scene, void *paths)
 static const int SIG_LOAD_FROM_SAVE[] = {
   0x4C,0x8D,0x45,W,0x48,0x8D,0x54,0x24,0x20,0x48,0x8B,0xCB,0xE8,W,W,W,W,
   0x48,0x8D,0x54,0x24,0x20,0x48,0x8B,0xCB,0xE8 };
+/* "Load from save" sets a global byte around the scene loader (server 1.069 0x1210046, client 0x15c8b66);
+ * the reader of the mission's {vars} block (Helpers) only reads each {value} while it is 1, otherwise
+ * every script variable keeps its default 0.  A reload goes through the mission start instead, so the
+ * byte must be set here too, or the server loses the variables of its checkpoint (skirmish doctrine and
+ * menus: only the signaller left in the reinforcements; Arnhem: zones/pressure counters reset).
+ * Reader: movzx eax,byte [flag]; mov rdx,r14; neg al; sbb ecx,ecx; xor r8d,r8d; and ecx,2; mov [mode],ecx */
+static const int SIG_VARS_READER[] = {
+  0x0F,0xB6,0x05,W,W,W,W,0x49,0x8B,0xD6,0xF6,0xD8,0x1B,0xC9,0x45,0x33,0xC0,0x83,0xE1,0x02,0x89,0x0D };
 static const int SIG_ACHIEVEMENT_EXEC[] = {
   0x48,0x8B,0xC4,0x48,0x89,0x70,0x20,0x55,0x48,0x8D,0x68,0xD8,0x48,0x81,0xEC,0x20,0x01,0x00,0x00,
   0x83,0x79,0x10,0xFF,0x48,0x8B,0xF1,0x0F,0x84 };
@@ -1616,6 +1639,429 @@ static const char *entity_label(BYTE *e, char *buf, size_t cap)
   snprintf(buf, cap, "%s '%s'", rtti_name_of(e, cls, sizeof cls), str);
   return buf;
 }
+/* Client, after a coop load: an entity that gets a network id (eEntityAssignIdCommand, re-key 0xa7ef80: erase the
+ * old key, map[new id] = entity) while a local entity still holds that id.  The holder would lose its key and the
+ * two would be mixed up (the building pieces were the big case: fixed at the source on the server, see "building
+ * pieces" below; this stays as a safety net).  Before the new entity takes the id, the holder moves to a fresh local
+ * id from the allocator range of the entity's provisional id, through the same re-key; the building pieces are
+ * linked by pointer (eGameEntityPlacer slots), so nothing else refers to the old id. */
+typedef void *(*RegistryFn)(void);
+typedef void (*RekeyFn)(void *entity, DWORD *id, WORD *word);
+typedef char (*UidAllocFn)(void *pool, int *index);
+static RegistryFn g_uid_registry;
+static UidAllocFn g_uid_alloc;
+static RekeyFn g_rekey_orig;
+static volatile LONG g_id_moves, g_id_move_fail;
+static void rekey_entity(BYTE *o, DWORD id)
+{
+  BYTE of = 0;
+  WORD word = 0;
+  safe_read(o + 0x30, &of, 1);
+  if (of & 2) safe_read(o + 0xdaa, &word, 2);           /* unchanged: its second registration stays as it is */
+  g_rekey_orig(o, &id, &word);
+}
+/* a free id from the allocator range that holds `around` (registry ranges +0x10/+0x58/+0xa0/+0xe8:
+ * {count, ?, base, pool}; the game's default is +0x58); 0 if none */
+static DWORD fresh_entity_id(DWORD around)
+{
+  BYTE *reg = g_uid_registry ? (BYTE *) g_uid_registry() : NULL, *range = NULL;
+  static const int ranges[] = { 0x10, 0x58, 0xa0, 0xe8 };
+  for (int i = 0; reg && i < 4 && range == NULL; i++) {
+    DWORD cnt = 0, base = 0;
+    if (safe_read(reg + ranges[i], &cnt, 4) && safe_read(reg + ranges[i] + 8, &base, 4) && cnt != 0 &&
+        (INT32) around >= (INT32) base && (INT32) around < (INT32) (base + cnt))
+      range = reg + ranges[i];
+  }
+  if (range == NULL && reg) range = reg + 0x58;
+  DWORD base = 0;
+  BYTE *pool = NULL;
+  int index = -1;
+  if (range == NULL || !safe_read(range + 8, &base, 4) || !safe_read(range + 0x10, &pool, sizeof pool) || pool == NULL ||
+      !g_uid_alloc(pool, &index) || index < 0)
+    return 0;
+  return base + (DWORD) index;
+}
+static int on_entity_rekey(void *ev, void *pid)
+{
+  if (g_is_server || !g_last_load_reload || g_remap_active > 0 || g_uid_registry == NULL || g_uid_alloc == NULL) return 0;
+  BYTE *e = (BYTE *) ev;
+  DWORD want = 0, cur = 0;
+  BYTE ef = 0;
+  if (e == NULL || !safe_read(pid, &want, 4) || !safe_read(e + 0x30, &ef, 1) || !(ef & 1) || !safe_read(e + 0xc0, &cur, 4)) return 0;
+  if (want == cur) return 0;
+  BYTE *o = entity_map_find(want);
+  if (o == NULL || o == e) return 0;
+  BYTE of = 0;
+  DWORD oid = 0;
+  if (!safe_read(o + 0x30, &of, 1) || !(of & 1) || !safe_read(o + 0xc0, &oid, 4) || oid != want) return 0;
+  char a[200], b[200];
+  DWORD fresh = fresh_entity_id(cur);     /* from the allocator range of the entity's provisional id */
+  if (fresh == 0) {
+    if (InterlockedIncrement(&g_id_move_fail) <= 5)
+      logf_("ERROR: entity ids: no free local id for %s (id %lu, wanted by %s)", entity_label(o, b, sizeof b),
+            (unsigned long) want, entity_label(e, a, sizeof a));
+    return 0;
+  }
+  rekey_entity(o, fresh);
+  LONG n = InterlockedIncrement(&g_id_moves);
+  if (n <= 5 || (n & (n - 1)) == 0)
+    logf_("entity ids: %s moved from id %lu to %lu for %s [#%ld]", entity_label(o, b, sizeof b), (unsigned long) want,
+          (unsigned long) fresh, entity_label(e, a, sizeof a), (long) n);
+  return 0;
+}
+/* the re-key: mov [rsp+10h],rbx; mov [rsp+18h],rbp; mov [rsp+20h],rsi; push rdi; push r14; push r15; sub rsp,40h;
+ * mov r14,r8; mov r15,rdx; mov rdi,rcx; call <id registry> */
+static const int SIG_REKEY[] = {
+  0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57,
+  0x41,0x56,0x41,0x57,0x48,0x83,0xEC,0x40,0x4D,0x8B,0xF0,0x4C,0x8B,0xFA,0x48,0x8B,0xF9,0xE8 };
+/* eUIDManager allocation: mov dword [rdx],-1; mov r9,rdx; xor edx,edx; xor r8d,r8d; jmp */
+static const int SIG_UID_ALLOC[] = { 0xC7,0x02,0xFF,0xFF,0xFF,0xFF,0x4C,0x8B,0xCA,0x33,0xD2,0x45,0x33,0xC0,0xE9 };
+typedef char (*UidMarkFn)(void *pool, int index);
+static UidMarkFn g_uid_mark;
+static void *g_uid_alloc_hook_orig;
+static volatile LONG g_piece_reserved;
+static int on_uid_alloc_server(void *pool, void *out);
+static void install_entity_id_moves(void)
+{
+  BYTE *rk = NULL, *ua = NULL;
+  int n1 = scan(SIG_REKEY, COUNT(SIG_REKEY), &rk), n2 = scan(SIG_UID_ALLOC, COUNT(SIG_UID_ALLOC), &ua);
+  if (n1 != 1 || n2 != 1) { logf_("ERROR: entity ids: re-key %d / id allocator %d matches: debris id fix off", n1, n2); return; }
+  g_uid_registry = (RegistryFn) call_target(rk + 33);
+  g_uid_alloc = (UidAllocFn) ua;
+  if (g_is_server) {
+    g_rekey_orig = (RekeyFn) rk;
+    static const int SIG_UID_MARK[] = {
+      0x4C,0x8B,0xC9,0x44,0x8B,0xC2,0x49,0xC1,0xE8,0x05,0x8B,0xCA,0x41,0xBB,0x01,0x00,0x00,0x00,0x45,0x8B,0xD3,0x49,0x8B,0x41,0x10 };
+    BYTE *um = NULL;
+    int k = scan(SIG_UID_MARK, COUNT(SIG_UID_MARK), &um);
+    if (k == 1) {
+      g_uid_mark = (UidMarkFn) um;
+      install_entry_hook(ua, 6, on_uid_alloc_server, &g_uid_alloc_hook_orig, "pieces: network id allocation");
+    } else logf_("ERROR: pieces: id mark %d matches: piece ids not reserved", k);
+  }
+  else install_entry_hook(rk, 5, on_entity_rekey, (void **) &g_rekey_orig, "entity ids: re-key");
+}
+
+/* ---- the building pieces' ids of a loaded match (server) ----
+ * The buildings' debris pieces (fh1_pc02, fm03dt_pc07...) are map entities linked to their building
+ * ({Link <piece id> {<building id> "<point>"}} in map.scn).  The server does not write them in its saves, so after a
+ * load its buildings create them again with new ids, while every client loads them with the map's ids: a command of
+ * the server for its piece 20 (a farm wall's) then moves the client's entity 20 (a house's piece).  The server reads
+ * the host's save (same PC) and, while the load links each piece, gives it back the id it has there; an entity
+ * holding that id gets a fresh one. */
+typedef struct { const BYTE *in; size_t inlen, pos; unsigned bitbuf, bitcnt; BYTE *out; size_t outcap, outlen; } Inflate;
+typedef struct { short count[16]; short symbol[288]; } Huffman;
+static int inf_bits(Inflate *z, unsigned n, unsigned *v)
+{
+  while (z->bitcnt < n) {
+    if (z->pos >= z->inlen) return 0;
+    z->bitbuf |= (unsigned) z->in[z->pos++] << z->bitcnt;
+    z->bitcnt += 8;
+  }
+  *v = z->bitbuf & ((1u << n) - 1);
+  z->bitbuf >>= n;
+  z->bitcnt -= n;
+  return 1;
+}
+static void huff_build(Huffman *h, const BYTE *len, int n)
+{
+  short offs[16];
+  memset(h->count, 0, sizeof h->count);
+  for (int i = 0; i < n; i++) h->count[len[i]]++;
+  h->count[0] = 0;
+  offs[1] = 0;
+  for (int i = 1; i < 15; i++) offs[i + 1] = (short) (offs[i] + h->count[i]);
+  for (int i = 0; i < n; i++) if (len[i]) h->symbol[offs[len[i]]++] = (short) i;
+}
+static int huff_decode(Inflate *z, const Huffman *h)
+{
+  int code = 0, first = 0, index = 0;
+  for (int len = 1; len <= 15; len++) {
+    unsigned b;
+    if (!inf_bits(z, 1, &b)) return -1;
+    code |= (int) b;
+    int count = h->count[len];
+    if (code - count < first) return h->symbol[index + (code - first)];
+    index += count; first += count; first <<= 1; code <<= 1;
+  }
+  return -1;
+}
+static int inf_codes(Inflate *z, const Huffman *lc, const Huffman *dc)
+{
+  static const short LBASE[29] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+  static const short LEXT[29] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+  static const short DBASE[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,
+                                   6145,8193,12289,16385,24577 };
+  static const short DEXT[30] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+  for (;;) {
+    int sym = huff_decode(z, lc);
+    if (sym < 0) return 0;
+    if (sym < 256) {
+      if (z->outlen >= z->outcap) return 0;
+      z->out[z->outlen++] = (BYTE) sym;
+    } else if (sym == 256) return 1;
+    else {
+      sym -= 257;
+      if (sym >= 29) return 0;
+      unsigned e;
+      if (!inf_bits(z, LEXT[sym], &e)) return 0;
+      size_t len = (size_t) LBASE[sym] + e;
+      int ds = huff_decode(z, dc);
+      if (ds < 0 || ds >= 30 || !inf_bits(z, DEXT[ds], &e)) return 0;
+      size_t dist = (size_t) DBASE[ds] + e;
+      if (dist > z->outlen || z->outlen + len > z->outcap) return 0;
+      for (size_t i = 0; i < len; i++, z->outlen++) z->out[z->outlen] = z->out[z->outlen - dist];
+    }
+  }
+}
+static int inflate_raw(Inflate *z)
+{
+  static Huffman lc, dc;                 /* simulation thread only */
+  unsigned last, type;
+  do {
+    if (!inf_bits(z, 1, &last) || !inf_bits(z, 2, &type)) return 0;
+    if (type == 0) {
+      z->bitbuf = 0; z->bitcnt = 0;
+      if (z->pos + 4 > z->inlen) return 0;
+      size_t len = z->in[z->pos] | (z->in[z->pos + 1] << 8);
+      z->pos += 4;
+      if (z->pos + len > z->inlen || z->outlen + len > z->outcap) return 0;
+      memcpy(z->out + z->outlen, z->in + z->pos, len);
+      z->pos += len; z->outlen += len;
+    } else if (type == 1) {
+      BYTE l[318];
+      int i = 0;
+      for (; i < 144; i++) l[i] = 8;
+      for (; i < 256; i++) l[i] = 9;
+      for (; i < 280; i++) l[i] = 7;
+      for (; i < 288; i++) l[i] = 8;
+      huff_build(&lc, l, 288);
+      for (i = 0; i < 30; i++) l[i] = 5;
+      huff_build(&dc, l, 30);
+      if (!inf_codes(z, &lc, &dc)) return 0;
+    } else if (type == 2) {
+      static const BYTE ORD[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
+      unsigned hlit, hdist, hclen, v;
+      if (!inf_bits(z, 5, &hlit) || !inf_bits(z, 5, &hdist) || !inf_bits(z, 4, &hclen)) return 0;
+      int nlen = (int) hlit + 257, ndist = (int) hdist + 1, ncode = (int) hclen + 4;
+      if (nlen > 286 || ndist > 30) return 0;
+      BYTE l[320];
+      memset(l, 0, sizeof l);
+      for (int i = 0; i < ncode; i++) { if (!inf_bits(z, 3, &v)) return 0; l[ORD[i]] = (BYTE) v; }
+      huff_build(&lc, l, 19);
+      int index = 0;
+      while (index < nlen + ndist) {
+        int sym = huff_decode(z, &lc);
+        if (sym < 0) return 0;
+        if (sym < 16) { l[index++] = (BYTE) sym; continue; }
+        BYTE len = 0;
+        if (sym == 16) {
+          if (index == 0 || !inf_bits(z, 2, &v)) return 0;
+          len = l[index - 1]; sym = 3 + (int) v;
+        } else if (sym == 17) { if (!inf_bits(z, 3, &v)) return 0; sym = 3 + (int) v; }
+        else { if (!inf_bits(z, 7, &v)) return 0; sym = 11 + (int) v; }
+        if (index + sym > nlen + ndist) return 0;
+        while (sym--) l[index++] = len;
+      }
+      huff_build(&lc, l, nlen);
+      huff_build(&dc, l + nlen, ndist);
+      if (!inf_codes(z, &lc, &dc)) return 0;
+    } else return 0;
+  } while (!last);
+  return 1;
+}
+/* one file of a zip archive, inflated; malloc'd, NUL terminated */
+static char *zip_read(const wchar_t *path, const char *want, size_t *size)
+{
+  FILE *f = _wfopen(path, L"rb");
+  if (f == NULL) return NULL;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  BYTE *d = n > 22 ? (BYTE *) malloc((size_t) n) : NULL;
+  if (d == NULL || fread(d, 1, (size_t) n, f) != (size_t) n) { fclose(f); free(d); return NULL; }
+  fclose(f);
+  char *res = NULL;
+  long e = n - 22;
+  while (e >= 0 && e > n - 22 - 0x10000 && *(DWORD *) (d + e) != 0x06054b50) e--;
+  if (e >= 0 && *(DWORD *) (d + e) == 0x06054b50) {
+    DWORD cd = *(DWORD *) (d + e + 16);
+    WORD cnt = *(WORD *) (d + e + 10);
+    size_t wl = strlen(want);
+    for (WORD i = 0; i < cnt && cd + 46 <= (DWORD) n && *(DWORD *) (d + cd) == 0x02014b50; i++) {
+      WORD method = *(WORD *) (d + cd + 10), nl = *(WORD *) (d + cd + 28), xl = *(WORD *) (d + cd + 30), cl = *(WORD *) (d + cd + 32);
+      DWORD csz = *(DWORD *) (d + cd + 20), usz = *(DWORD *) (d + cd + 24), lo = *(DWORD *) (d + cd + 42);
+      if (nl == wl && cd + 46 + nl <= (DWORD) n && memcmp(d + cd + 46, want, wl) == 0 && lo + 30 <= (DWORD) n &&
+          *(DWORD *) (d + lo) == 0x04034b50 && usz < 0x10000000) {
+        DWORD data = lo + 30 + *(WORD *) (d + lo + 26) + *(WORD *) (d + lo + 28);
+        if (data + csz > (DWORD) n) break;
+        res = (char *) malloc((size_t) usz + 1);
+        if (res == NULL) break;
+        if (method == 0 && csz == usz) memcpy(res, d + data, usz);
+        else if (method == 8) {
+          Inflate z;
+          memset(&z, 0, sizeof z);
+          z.in = d + data; z.inlen = csz; z.out = (BYTE *) res; z.outcap = usz;
+          if (!inflate_raw(&z) || z.outlen != usz) { free(res); res = NULL; break; }
+        } else { free(res); res = NULL; break; }
+        res[usz] = 0;
+        *size = usz;
+        break;
+      }
+      cd += 46 + nl + xl + cl;
+    }
+  }
+  free(d);
+  return res;
+}
+typedef struct { DWORD parent, child; char point[48]; BYTE own; } PieceLink;   /* own: also in the server's save */
+static PieceLink *g_piece;                 /* open addressing on (parent, point) */
+static int g_piece_cap, g_piece_n;
+static volatile LONG g_piece_fixed, g_piece_same, g_piece_moved, g_piece_missing;
+static unsigned piece_hash(DWORD parent, const char *point)
+{
+  unsigned h = 2166136261u ^ parent;
+  for (const char *c = point; *c; c++) h = (h ^ (BYTE) *c) * 16777619u;
+  return h;
+}
+static void piece_table_free(void)
+{
+  free(g_piece); g_piece = NULL; g_piece_cap = g_piece_n = 0;
+}
+static DWORD piece_lookup(DWORD parent, const char *point);
+static int piece_slot(DWORD parent, const char *point);
+static void piece_table_load(const char *host_save, const char *own_save)
+{
+  piece_table_free();
+  g_piece_fixed = g_piece_same = g_piece_moved = g_piece_missing = 0;
+  g_piece_reserved = 0;
+  wchar_t path[MAX_PATH * 2];
+  save_folder_path(host_save, L".sav", path, MAX_PATH * 2);
+  size_t size = 0;
+  char *scn = path[0] ? zip_read(path, "map.scn", &size) : NULL;
+  if (scn == NULL) { logf_("ERROR: pieces: map.scn of '%s' not readable: piece ids not restored", host_save); return; }
+  int links = 0;
+  for (char *q = strstr(scn, "{Link "); q; q = strstr(q + 6, "{Link ")) links++;
+  g_piece_cap = 1;
+  while (g_piece_cap < links * 2 + 16) g_piece_cap <<= 1;
+  g_piece = (PieceLink *) calloc((size_t) g_piece_cap, sizeof *g_piece);
+  if (g_piece == NULL) { free(scn); g_piece_cap = 0; return; }
+  for (char *q = strstr(scn, "{Link "); q; q = strstr(q + 6, "{Link ")) {
+    unsigned c = 0, par = 0;
+    char point[48];
+    if (sscanf(q, "{Link %x {%x \"%47[^\"]\"}}", &c, &par, point) != 3) continue;
+    unsigned h = piece_hash(par, point) & (unsigned) (g_piece_cap - 1);
+    while (g_piece[h].point[0] && !(g_piece[h].parent == par && strcmp(g_piece[h].point, point) == 0))
+      h = (h + 1) & (unsigned) (g_piece_cap - 1);
+    if (g_piece[h].point[0] == 0) g_piece_n++;
+    g_piece[h].parent = par; g_piece[h].child = c;
+    strcpy(g_piece[h].point, point);
+  }
+  free(scn);
+  int own = 0;
+  save_folder_path(own_save, L".sav", path, MAX_PATH * 2);
+  size_t osize = 0;
+  char *oscn = path[0] ? zip_read(path, "map.scn", &osize) : NULL;
+  for (char *q = oscn ? strstr(oscn, "{Link ") : NULL; q; q = strstr(q + 6, "{Link ")) {
+    unsigned c = 0, par = 0;
+    char point[48];
+    if (sscanf(q, "{Link %x {%x \"%47[^\"]\"}}", &c, &par, point) != 3) continue;
+    int k = piece_slot(par, point);
+    if (k >= 0 && g_piece[k].child == c) { g_piece[k].own = 1; own++; }
+  }
+  if (oscn == NULL) logf_("pieces: the server's own save '%s' not readable", own_save);
+  free(oscn);
+  logf_("pieces: %d building piece links read from '%s' (map.scn %lu bytes), %d also in the server's save", g_piece_n,
+        host_save, (unsigned long) size, own);
+}
+static int piece_slot(DWORD parent, const char *point)
+{
+  if (g_piece_n == 0) return -1;
+  unsigned h = piece_hash(parent, point) & (unsigned) (g_piece_cap - 1);
+  for (int k = 0; k < g_piece_cap && g_piece[h].point[0]; k++, h = (h + 1) & (unsigned) (g_piece_cap - 1))
+    if (g_piece[h].parent == parent && strcmp(g_piece[h].point, point) == 0) return (int) h;
+  return -1;
+}
+static DWORD piece_lookup(DWORD parent, const char *point)
+{
+  int k = piece_slot(parent, point);
+  return k < 0 ? 0 : g_piece[k].child;
+}
+/* server, while a checkpoint loads: at the first id handed out from the network pool (the load builds the pool)
+ * the host's piece ids are reserved, so no other new entity gets one before its piece is linked (a new entity's id
+ * goes to the clients when it is created: it cannot be moved afterwards). */
+static int on_uid_alloc_server(void *pool, void *out)
+{
+  (void) out;
+  if (!g_is_server || g_remap_active <= 0 || g_piece_n == 0 || g_piece_reserved || g_uid_mark == NULL || g_uid_registry == NULL)
+    return 0;
+  BYTE *reg = (BYTE *) g_uid_registry(), *np = NULL;
+  DWORD base = 0, cnt = 0;
+  if (reg == NULL || !safe_read(reg + 0x20, &np, sizeof np) || np != (BYTE *) pool || !safe_read(reg + 0x18, &base, 4) ||
+      !safe_read(reg + 0x10, &cnt, 4))
+    return 0;
+  g_piece_reserved = 1;
+  long marked = 0, busy = 0, outside = 0;
+  for (int i = 0; i < g_piece_cap; i++) {
+    if (g_piece[i].point[0] == 0 || g_piece[i].own) continue;
+    DWORD d = g_piece[i].child;
+    if (d < base || d - base >= cnt) { outside++; continue; }
+    if (g_uid_mark(pool, (int) (d - base))) marked++; else busy++;
+  }
+  logf_("pieces: %ld piece ids reserved in the network id pool (%ld already used, %ld outside it)", marked, busy, outside);
+  return 0;
+}
+
+/* server, while a checkpoint loads: the piece about to be linked to slot `slot` of the placer gets the host's id */
+static void restore_piece_id(BYTE *placer, BYTE *child, int slot)
+{
+  if (!g_is_server || g_remap_active <= 0 || g_piece_n == 0 || g_rekey_orig == NULL) return;
+  BYTE *parent = NULL, *sb = NULL, *se = NULL;
+  DWORD pid = 0, cid = 0;
+  if (!safe_read(placer + 0x40, &parent, sizeof parent) || parent == NULL || !safe_read(parent + 0xc0, &pid, 4) ||
+      !safe_read(placer + 0x28, &sb, sizeof sb) || !safe_read(placer + 0x30, &se, sizeof se) || sb == NULL ||
+      slot < 0 || (SIZE_T) slot >= (SIZE_T) (se - sb) / 0x298 || !safe_read(child + 0xc0, &cid, 4))
+    return;
+  char point[64];
+  msvc_cstr((const MsvcString *) (sb + (SIZE_T) slot * 0x298 + 0x40), point, sizeof point);
+  DWORD want = piece_lookup(pid, point);
+  if (want == 0) { InterlockedIncrement(&g_piece_missing); return; }
+  if (want == cid) { InterlockedIncrement(&g_piece_same); return; }
+  BYTE cf = 0;
+  if (!safe_read(child + 0x30, &cf, 1) || !(cf & 1)) return;
+  BYTE *holder = entity_map_find(want);
+  char a[200], b[200];
+  if (holder && holder != child) {
+    DWORD fresh = fresh_entity_id(want);
+    if (fresh == 0) { logf_("ERROR: pieces: no free id for %s", entity_label(holder, b, sizeof b)); return; }
+    rekey_entity(holder, fresh);
+    LONG m = InterlockedIncrement(&g_piece_moved);
+    if (m <= 5) logf_("pieces: %s moved from id %lu to %lu for %s", entity_label(holder, b, sizeof b), (unsigned long) want,
+                      (unsigned long) fresh, entity_label(child, a, sizeof a));
+  }
+  rekey_entity(child, want);
+  LONG n = InterlockedIncrement(&g_piece_fixed);
+  if (n <= 5) logf_("pieces: %s of building %lu (%s) id %lu -> %lu", entity_label(child, a, sizeof a), (unsigned long) pid,
+                    point, (unsigned long) cid, (unsigned long) want);
+}
+
+static int on_piece_link(void *placer, void *child, INT64 slot)
+{
+  restore_piece_id((BYTE *) placer, (BYTE *) child, (int) (short) slot);
+  return 0;
+}
+static void *g_link_orig;
+static const int SIG_LINK[] = { 0x4C,0x8B,0xDC,0x66,0x45,0x89,0x43,0x18,0x49,0x89,0x53,0x10,0x49,0x89,0x4B,0x08,
+  0x55,0x53,0x41,0x55,0x41,0x56,0x49,0x8D,0xAB,0xF8,0xFE,0xFF,0xFF };
+/* eGameEntityPlacer link (0x78f2d0 client, 0x5a2610 server): placer, entity, slot index */
+static void install_piece_link(void)
+{
+  BYTE *at = NULL;
+  int n = scan(SIG_LINK, COUNT(SIG_LINK), &at);
+  if (n == 1) install_entry_hook(at, 8, (EntryHandler) (void *) on_piece_link, &g_link_orig, "pieces: link");
+  else logf_("ERROR: pieces: link %d matches: piece ids not restored", n);
+}
+
 static void install_entity_map_fix(void)
 {
   int fixed = 0;
@@ -1650,6 +2096,8 @@ static void install_entity_map_fix(void)
     from = at + 1;
   }
   if (fixed == 0) logf_("ERROR: entity map fix: unregister erase site not found");
+  if (g_entity_map) install_entity_id_moves();
+  if (g_is_server) install_piece_link();
 }
 
 /* Automatic restart after "Reload" (host client only).  The reload is armed on every peer by the
@@ -2331,6 +2779,16 @@ static void install_reload(const char *role, int is_server)
   if (memcmp(loader, loader_head, 5) != 0) { logf_("ERROR: reload: unexpected scene loader prologue"); return; }
   logf_("reload: path builder +0x%llx", (unsigned long long) ((BYTE *) g_path_builder - g_base));
   if (!install_entry_hook(loader, 5, (EntryHandler) on_scene_load, (void **) &g_loader_orig, "reload: scene loader")) return;
+  {
+    BYTE *vr = NULL;
+    int nv = scan(SIG_VARS_READER, COUNT(SIG_VARS_READER), &vr);
+    if (nv == 1) {
+      g_vars_load_flag = vr + 7 + *(INT32 *) (vr + 3);
+      logf_("reload: script variables are read with the load flag at +0x%llx",
+            (unsigned long long) ((BYTE *) g_vars_load_flag - g_base));
+    } else
+      logf_("ERROR: reload: script variables reader signature matches %d: variables not restored by reloads", nv);
+  }
   BYTE *ach = NULL;
   n = scan(SIG_ACHIEVEMENT_EXEC, COUNT(SIG_ACHIEVEMENT_EXEC), &ach);
   if (n != 1) { logf_("ERROR: reload: achievement command signature matches %d", n); return; }
